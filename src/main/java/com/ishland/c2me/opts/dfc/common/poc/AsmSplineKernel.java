@@ -96,7 +96,9 @@ final class AsmSplineKernel {
 
         /**
          * The shape for this platform: {@code -Dc2me.dfc.asm.width} (128, 256 or 512) or else the
-         * widest vectors up to 512 bits, and {@code -Dc2me.dfc.asm.unroll} (1, 2 or 4) or else 1.
+         * widest vectors up to 512 bits, and {@code -Dc2me.dfc.asm.unroll} (1, 2 or 4) or else 2:
+         * two vectors in flight were fastest on the Zen 5 at 512 bits, the Pixel's SVE and the
+         * K3's RVV (2026-12-05), and a platform with too few registers for two falls back to one.
          */
         static Shape configured(Platform platform) {
             final String w = System.getProperty("c2me.dfc.asm.width");
@@ -110,7 +112,7 @@ final class AsmSplineKernel {
                 }
                 if (width == 0) throw new UnsupportedOperationException(platform + " has no vector registers of 128 to 512 bits");
             }
-            return new Shape(width, Integer.getInteger("c2me.dfc.asm.unroll", 1));
+            return new Shape(width, Integer.getInteger("c2me.dfc.asm.unroll", 2));
         }
     }
 
