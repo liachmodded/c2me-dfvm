@@ -166,7 +166,30 @@ final class AsmSplineKernel {
     }
 
     static Kernel generate(Node[] executionOrder, int slotCount, int batchCount) {
-        return generate(Platform.host(), executionOrder, slotCount, batchCount, true);
+        final Kernel kernel = generate(Platform.host(), executionOrder, slotCount, batchCount, true);
+        dump(kernel, "host", executionOrder.length);
+        final Platform host = Platform.host();
+        if (System.getProperty("c2me.dfc.asm.dump") != null && host.has(portableasm.x86.X86.AVX2)) {
+            // The x86-64-v3 code clang is given, for comparing listings.
+            final Platform avx2 = Platform.of(portableasm.Isa.X86_64, portableasm.Os.LINUX, portableasm.x86.X86.AVX,
+                    portableasm.x86.X86.AVX2, portableasm.x86.X86.FMA, portableasm.x86.X86.BMI2);
+            dump(generate(avx2, executionOrder, slotCount, batchCount, false), "avx2", executionOrder.length);
+        }
+        return kernel;
+    }
+
+    /** With {@code -Dc2me.dfc.asm.dump=DIR}, writes the code and listing as DIR/spline-NODES-WHICH.{bin,lst}. */
+    private static void dump(Kernel kernel, String which, int nodes) {
+        final String dir = System.getProperty("c2me.dfc.asm.dump");
+        if (dir == null) return;
+        try {
+            final java.nio.file.Path base = java.nio.file.Path.of(dir);
+            java.nio.file.Files.createDirectories(base);
+            java.nio.file.Files.write(base.resolve("spline-" + nodes + "-" + which + ".bin"), kernel.code());
+            java.nio.file.Files.writeString(base.resolve("spline-" + nodes + "-" + which + ".lst"), kernel.listing());
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
     }
 
     static Kernel generate(Platform platform, Node[] executionOrder, int slotCount, int batchCount, boolean link) {
