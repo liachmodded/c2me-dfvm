@@ -165,8 +165,21 @@ final class AsmSplineKernel {
         this.bucketRowCount = rows;
     }
 
+    /**
+     * The platform to generate for: the host, or with {@code -Dc2me.dfc.asm.platform=avx2} on an
+     * x86-64 host, the host without AVX-512 (to compare the two).
+     */
+    static Platform target() {
+        final Platform host = Platform.host();
+        if ("avx2".equalsIgnoreCase(System.getProperty("c2me.dfc.asm.platform"))) {
+            return Platform.of(portableasm.Isa.X86_64, host.os(), portableasm.x86.X86.AVX, portableasm.x86.X86.AVX2,
+                    portableasm.x86.X86.FMA, portableasm.x86.X86.BMI2);
+        }
+        return host;
+    }
+
     static Kernel generate(Node[] executionOrder, int slotCount, int batchCount) {
-        final Kernel kernel = generate(Platform.host(), executionOrder, slotCount, batchCount, true);
+        final Kernel kernel = generate(target(), executionOrder, slotCount, batchCount, true);
         dump(kernel, "host", executionOrder.length);
         final Platform host = Platform.host();
         if (System.getProperty("c2me.dfc.asm.dump") != null && host.has(portableasm.x86.X86.AVX2)) {
