@@ -35,8 +35,13 @@ dependencies {
 	implementation "tools.profiler:async-profiler:4.6"
 
 	// The spline kernel is generated at run time; nothing native is shipped.
-	implementation "portableasm:portable-asm:0.1-SNAPSHOT"
-	include "portableasm:portable-asm:0.1-SNAPSHOT"
+	// -PportableAsmJar=/path/to/portable-asm.jar takes a jar built elsewhere instead.
+	if (project.findProperty('portableAsmJar')) {
+		implementation files(project.findProperty('portableAsmJar'))
+	} else {
+		implementation "portableasm:portable-asm:0.1-SNAPSHOT"
+		include "portableasm:portable-asm:0.1-SNAPSHOT"
+	}
 
 	testImplementation platform("org.junit:junit-bom:5.13.4")
 	testImplementation "org.junit.jupiter:junit-jupiter"

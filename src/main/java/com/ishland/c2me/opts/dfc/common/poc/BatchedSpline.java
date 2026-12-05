@@ -16,6 +16,7 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.VarHandle;
 import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,7 +30,8 @@ import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
- * Compiles Minecraft splines into a fixed schedule for the native AVX2 evaluator.
+ * Compiles Minecraft splines into a fixed schedule for a native evaluator: the AVX2 C kernel, or
+ * one generated with portable-asm for the host ({@link #generated}).
  * The root must be a {@link Spline.Implementation}. Constant endpoints are inlined.
  * A node has at most 256 knots and reserves bucket 255 if it can extrapolate left.
  * A program has at most 64 nodes and 64 reusable result slots.
@@ -73,6 +75,17 @@ public final class BatchedSpline {
         return new BatchedSpline(spline, coordinateConsumer, batchCount, ProgramMode.STATIC_DATA);
     }
 
+    /** Generates a kernel for the scheduled graph with portable-asm, for the host, using the default batch size. */
+    public static <I extends ToFloatFunction<?>> BatchedSpline generated(
+            Spline<I> spline, Consumer<? super I> coordinateConsumer) {
+        return generated(spline, coordinateConsumer, DEFAULT_BATCH_SIZE);
+    }
+
+    public static <I extends ToFloatFunction<?>> BatchedSpline generated(
+            Spline<I> spline, Consumer<? super I> coordinateConsumer, int batchCount) {
+        return new BatchedSpline(spline, coordinateConsumer, batchCount, ProgramMode.GENERATED);
+    }
+
     /** Compiles a Clang kernel for the scheduled graph using the default batch size. */
     public static <I extends ToFloatFunction<?>> BatchedSpline specialized(
             Spline<I> spline, Consumer<? super I> coordinateConsumer) {
@@ -97,6 +110,7 @@ public final class BatchedSpline {
             case GENERIC -> NativeProgram.create(executionOrder, slotCount, batchCount);
             case STATIC_DATA, SWITCH -> new SpecializedProgram(BatchedSplineSpecializer.compile(
                     executionOrder, slotCount, batchCount, mode == ProgramMode.STATIC_DATA, Native.LINKER));
+            case GENERATED -> new GeneratedProgram(AsmSplineKernel.generate(executionOrder, slotCount, batchCount));
         };
         this.coordinateCount = builder.coordinateIndices.size();
     }
@@ -206,13 +220,43 @@ public final class BatchedSpline {
                 float[] endpointValues, boolean hasChildren) {}
 
     private enum ProgramMode {
-        GENERIC, STATIC_DATA, SWITCH
+        GENERIC, STATIC_DATA, SWITCH, GENERATED
     }
 
     private interface Program {
         void fill(MemorySegment coordinates, int groupCount, MemorySegment output);
 
         long repeat(MemorySegment coordinates, int groupCount, MemorySegment output, MemorySegment stop);
+    }
+
+    /** A kernel generated with portable-asm; its scratch area is per thread. */
+    private static final class GeneratedProgram implements Program {
+        private static final VarHandle STOP = ValueLayout.JAVA_INT.varHandle();
+
+        private final AsmSplineKernel.Kernel kernel;
+        private final ThreadLocal<MemorySegment> scratch;
+
+        private GeneratedProgram(AsmSplineKernel.Kernel kernel) {
+            this.kernel = kernel;
+            this.scratch = ThreadLocal.withInitial(() -> Arena.ofAuto().allocate(kernel.scratchBytes(), 64));
+        }
+
+        @Override
+        public void fill(MemorySegment coordinates, int groupCount, MemorySegment output) {
+            kernel.fill().fill(coordinates, groupCount, output, kernel.tables(), scratch.get());
+        }
+
+        @Override
+        public long repeat(MemorySegment coordinates, int groupCount, MemorySegment output, MemorySegment stop) {
+            final AsmSplineKernel.Fill fill = kernel.fill();
+            final MemorySegment tables = kernel.tables(), area = scratch.get();
+            long completed = 0;
+            while ((int) STOP.getVolatile(stop, 0L) == 0) {
+                fill.fill(coordinates, groupCount, output, tables, area);
+                completed++;
+            }
+            return completed;
+        }
     }
 
     private record SpecializedProgram(BatchedSplineSpecializer.Kernel kernel) implements Program {

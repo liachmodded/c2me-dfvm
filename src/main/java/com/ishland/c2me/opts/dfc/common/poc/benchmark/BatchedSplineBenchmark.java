@@ -196,7 +196,7 @@ public final class BatchedSplineBenchmark {
     }
 
     private enum Variant {
-        GENERIC("batched"), STATIC_DATA("static-data"), SPECIALIZED("specialized");
+        GENERIC("batched"), STATIC_DATA("static-data"), SPECIALIZED("specialized"), GENERATED("portable-asm");
 
         private final String benchmarkName;
 
@@ -205,7 +205,11 @@ public final class BatchedSplineBenchmark {
         }
 
         private static Variant configured() {
-            final String value = System.getProperty(BenchmarkRunner.PROPERTY_PREFIX + "specialize", "false");
+            // Without the C library in the jar (built with -PnativeSpline=true), the generated kernel.
+            final String fallback = BatchedSplineBenchmark.class.getResource("/native/linux-x86_64/libc2me_batched_spline.so") == null
+                    ? "asm" : "false";
+            final String value = System.getProperty(BenchmarkRunner.PROPERTY_PREFIX + "specialize", fallback);
+            if (value.equalsIgnoreCase("asm")) return GENERATED;
             if (value.equalsIgnoreCase("data")) return STATIC_DATA;
             return Boolean.parseBoolean(value) ? SPECIALIZED : GENERIC;
         }
@@ -300,6 +304,7 @@ public final class BatchedSplineBenchmark {
                 case GENERIC -> new BatchedSpline(spline, collectInput);
                 case STATIC_DATA -> BatchedSpline.withStaticData(spline, collectInput);
                 case SPECIALIZED -> BatchedSpline.specialized(spline, collectInput);
+                case GENERATED -> BatchedSpline.generated(spline, collectInput);
             };
             batchedFill = batched.prepareNativeFill(output.count(), compiledInputs.toArray(float[][]::new));
 

@@ -24,7 +24,10 @@ public final class BenchmarkRunner {
 
     public static final String PROPERTY_PREFIX = "c2me.dfc.benchmark.";
 
-    private static final AsyncProfiler PROFILER = AsyncProfiler.getInstance();
+    /** Loaded on first use: async-profiler has no library for some platforms (RISC-V). */
+    private static final class Profiler {
+        private static final AsyncProfiler INSTANCE = AsyncProfiler.getInstance();
+    }
 
     private BenchmarkRunner() {
     }
@@ -161,7 +164,7 @@ public final class BenchmarkRunner {
             }
             /*
             try {
-                PROFILER.execute("start,event=cpu");
+                Profiler.INSTANCE.execute("start,event=cpu");
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
@@ -172,9 +175,9 @@ public final class BenchmarkRunner {
             }
             /*
             try {
-                String result = PROFILER.execute("dump,flat=25");
+                String result = Profiler.INSTANCE.execute("dump,flat=25");
                 Files.writeString(config.reportDir.resolve(benchmark.name), result);
-                PROFILER.stop();
+                Profiler.INSTANCE.stop();
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
