@@ -67,8 +67,10 @@ final class BatchedSplineSpecializer {
         source.append("};\n\n").append(nodes).append("};\n\n");
         source.append(cFormat("""
                 __attribute__((visibility("default")))
-                void c2me_batched_spline_specialized(const float *coordinates, uint32_t group_count, float *output) {
-                    fill_spline_graph(nodes, tables, %d, %d, %d, %d, %s, coordinates, group_count, output);
+                void c2me_batched_spline_specialized(const float *coordinates, uint32_t group_count,
+                                                     uint64_t coordinate_stride, float *output) {
+                    fill_spline_graph(nodes, tables, %d, %d, %d, %d, %s, coordinates, group_count,
+                                      coordinate_stride, output);
                 }
                 """, executionOrder.length, bucketCount, slotCount, batchCount, cBits(prepareMask)));
         return source.toString();
@@ -93,8 +95,8 @@ final class BatchedSplineSpecializer {
         final long rootMask = 1L << (executionOrder.length - 1);
         source.append(cFormat("""
                 __attribute__((visibility("default")))
-                void c2me_batched_spline_specialized(const float *coordinates, uint32_t group_count, float *output) {
-                    const size_t coordinate_stride = (size_t)group_count * LANES;
+                void c2me_batched_spline_specialized(const float *coordinates, uint32_t group_count,
+                                                     uint64_t coordinate_stride, float *output) {
                 %s
                     _Alignas(32) float results[%d * RESULT_STRIDE];
                     for (size_t base_group = 0; base_group < group_count; base_group += %d) {
@@ -259,7 +261,8 @@ final class BatchedSplineSpecializer {
                 final SymbolLookup library = SymbolLookup.libraryLookup(output, Arena.global());
                 final MemorySegment entryPoint = library.findOrThrow("c2me_batched_spline_specialized");
                 return new Kernel(entryPoint, linker.downcallHandle(entryPoint,
-                        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS)));
+                        FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                                ValueLayout.ADDRESS)));
             } finally {
 //                Files.deleteIfExists(log);
 //                Files.deleteIfExists(input);

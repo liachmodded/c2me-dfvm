@@ -63,8 +63,9 @@ static void evaluate_leaf(unsigned knots, const float *locations, const float *d
 
 INLINE_KERNEL void fill_spline_graph(const struct spline_node *nodes, const float *tables, uint32_t node_count,
                                     uint32_t bucket_count, uint32_t slot_count, uint32_t batch_groups,
-                                    uint64_t prepare_mask, const float *coordinates, uint32_t group_count, float *output) {
-    const size_t coordinate_stride = (size_t)group_count * LANES;
+                                    uint64_t prepare_mask, const float *coordinates, uint32_t group_count,
+                                    uint64_t coordinate_stride, float *output) {
+    // coordinate_stride: floats from one coordinate to the next, at least group_count * LANES.
     const uint64_t root = UINT64_C(1) << (node_count - 1);
     const size_t bucket_stride = (size_t)batch_groups * LANES;
     const size_t bucket_bytes = bucket_count * bucket_stride;

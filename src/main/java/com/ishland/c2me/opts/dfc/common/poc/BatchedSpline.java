@@ -287,21 +287,33 @@ public final class BatchedSpline {
     }
 
     /**
-     * The coordinates as the C kernels take them, one block with a stride of {@code groupCount}
-     * groups: the segments themselves where they are laid out that way, else a copy made now.
+     * The coordinates as the C kernels take them: a base, and a stride in floats from one
+     * coordinate to the next. Each coordinate starts on a cache line.
      */
-    private static MemorySegment contiguous(MemorySegment[] coordinates, int groupCount) {
-        final long stride = (long) groupCount * LANES * Float.BYTES;
-        boolean adjacent = true;
-        for (int i = 0; i < coordinates.length && adjacent; i++) {
-            adjacent = coordinates[i].address() == coordinates[0].address() + i * stride && coordinates[i].byteSize() >= stride;
+    private record Block(MemorySegment base, long stride) {}
+
+    /**
+     * The segments themselves where they are evenly spaced on cache lines, each with room for
+     * {@code groupCount} groups (the workspace's are); else a copy made now, each coordinate on a
+     * cache line of its own.
+     */
+    private static Block contiguous(MemorySegment[] coordinates, int groupCount) {
+        final long needed = (long) groupCount * LANES * Float.BYTES;
+        if (coordinates.length == 0) return new Block(Arena.ofAuto().allocate(CACHE_LINE, CACHE_LINE), 0);
+        final long spacing = coordinates.length > 1 ? coordinates[1].address() - coordinates[0].address()
+                : Math.ceilDiv(needed, CACHE_LINE) * CACHE_LINE;
+        boolean inPlace = spacing >= needed && spacing % CACHE_LINE == 0
+                && (coordinates[0].address() & (CACHE_LINE - 1)) == 0;
+        for (int i = 0; i < coordinates.length && inPlace; i++) {
+            inPlace = coordinates[i].address() == coordinates[0].address() + i * spacing && coordinates[i].byteSize() >= needed;
         }
-        if (adjacent && coordinates.length > 0) {
-            return coordinates[0].reinterpret(stride * coordinates.length);
+        if (inPlace) {
+            return new Block(coordinates[0].reinterpret(spacing * (coordinates.length - 1) + needed), spacing / Float.BYTES);
         }
-        final MemorySegment block = Arena.ofAuto().allocate(Math.max(1, stride * coordinates.length), CACHE_LINE);
-        for (int i = 0; i < coordinates.length; i++) MemorySegment.copy(coordinates[i], 0, block, i * stride, stride);
-        return block;
+        final long stride = Math.ceilDiv(needed, CACHE_LINE) * CACHE_LINE;
+        final MemorySegment block = Arena.ofAuto().allocate(stride * coordinates.length, CACHE_LINE);
+        for (int i = 0; i < coordinates.length; i++) MemorySegment.copy(coordinates[i], 0, block, i * stride, needed);
+        return new Block(block, stride / Float.BYTES);
     }
 
     /** A kernel generated with portable-asm. It reads each coordinate where it is, through a table of pointers. */
@@ -342,7 +354,7 @@ public final class BatchedSpline {
         @Override
         public Bound bind(MemorySegment[] coordinateSegments, int count, MemorySegment output) {
             final int groupCount = Math.ceilDiv(count, LANES);
-            final MemorySegment coordinates = contiguous(coordinateSegments, groupCount);
+            final Block coordinates = contiguous(coordinateSegments, groupCount);
             return new Bound() {
                 @Override
                 public void fill() {
@@ -356,18 +368,19 @@ public final class BatchedSpline {
             };
         }
 
-        private void fill(MemorySegment coordinates, int groupCount, MemorySegment output) {
+        private void fill(Block coordinates, int groupCount, MemorySegment output) {
             try {
-                kernel.fill().invokeExact(coordinates, groupCount, output);
+                kernel.fill().invokeExact(coordinates.base(), groupCount, coordinates.stride(), output);
             } catch (Throwable cause) {
                 throw new AssertionError("Native spline fill failed", cause);
             }
         }
 
-        private long repeat(MemorySegment coordinates, int groupCount, MemorySegment output, MemorySegment stop) {
+        private long repeat(Block coordinates, int groupCount, MemorySegment output, MemorySegment stop) {
             final MethodHandle repeat = Native.Continuous.SPECIALIZED;
             try {
-                return (long) repeat.invokeExact(kernel.entryPoint(), coordinates, groupCount, output, stop);
+                return (long) repeat.invokeExact(kernel.entryPoint(), coordinates.base(), groupCount, coordinates.stride(),
+                        output, stop);
             } catch (Throwable cause) {
                 throw new AssertionError("Continuous native spline fill failed", cause);
             }
@@ -427,7 +440,7 @@ public final class BatchedSpline {
         @Override
         public Bound bind(MemorySegment[] coordinateSegments, int count, MemorySegment output) {
             final int groupCount = Math.ceilDiv(count, LANES);
-            final MemorySegment coordinates = contiguous(coordinateSegments, groupCount);
+            final Block coordinates = contiguous(coordinateSegments, groupCount);
             return new Bound() {
                 @Override
                 public void fill() {
@@ -441,21 +454,21 @@ public final class BatchedSpline {
             };
         }
 
-        private void fill(MemorySegment coordinates, int groupCount, MemorySegment output) {
+        private void fill(Block coordinates, int groupCount, MemorySegment output) {
             final MethodHandle fill = Native.Generic.FILL;
             try {
                 fill.invokeExact(nodes, tables, nodeCount, bucketCount, slotCount, batchCount, prepareMask,
-                        coordinates, groupCount, output);
+                        coordinates.base(), groupCount, coordinates.stride(), output);
             } catch (Throwable cause) {
                 throw new AssertionError("Native spline fill failed", cause);
             }
         }
 
-        private long repeat(MemorySegment coordinates, int groupCount, MemorySegment output, MemorySegment stop) {
+        private long repeat(Block coordinates, int groupCount, MemorySegment output, MemorySegment stop) {
             final MethodHandle repeat = Native.Continuous.GENERIC;
             try {
                 return (long) repeat.invokeExact(nodes, tables, nodeCount, bucketCount, slotCount, batchCount, prepareMask,
-                        coordinates, groupCount, output, stop);
+                        coordinates.base(), groupCount, coordinates.stride(), output, stop);
             } catch (Throwable cause) {
                 throw new AssertionError("Continuous native spline fill failed", cause);
             }
@@ -504,7 +517,7 @@ public final class BatchedSpline {
 
         private static final FunctionDescriptor GENERIC_FILL = FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                 ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS);
+                ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS);
 
         private static final class Generic {
             private static final MethodHandle FILL = LINKER.downcallHandle(
@@ -517,7 +530,7 @@ public final class BatchedSpline {
             private static final MethodHandle SPECIALIZED = LINKER.downcallHandle(
                     LIBRARY.findOrThrow("c2me_batched_spline_repeat_specialized"),
                     FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
-                            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+                            ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
         }
     }
 
