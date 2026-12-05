@@ -79,6 +79,11 @@ def compileNative = tasks.register('compileNative', Exec) {
 }
 
 loom {
+    // -PserverOnly=true: the server jar alone, without the client's libraries, which have no
+    // natives for some platforms (RISC-V). Enough for runServer and the benchmark.
+    if (project.findProperty('serverOnly') == 'true') {
+        serverOnlyMinecraftJar()
+    }
     useIntermediateMappings = true
     intermediaryUrl = 'https://repo.codemc.io/repository/relativitymc/org/relativitymc/intermediary/%1$s/intermediary-%1$s-v2.jar'
 
