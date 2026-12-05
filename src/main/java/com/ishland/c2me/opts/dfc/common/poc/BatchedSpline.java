@@ -112,7 +112,7 @@ public final class BatchedSpline {
             case GENERIC -> NativeProgram.create(executionOrder, slotCount, batchCount);
             case STATIC_DATA, SWITCH -> new SpecializedProgram(BatchedSplineSpecializer.compile(
                     executionOrder, slotCount, batchCount, mode == ProgramMode.STATIC_DATA, Native.LINKER));
-            case GENERATED -> new GeneratedProgram(AsmSplineKernel.generate(executionOrder, slotCount, batchCount));
+            case GENERATED -> new GeneratedProgram(AsmSplineKernel.generate(executionOrder, slotCount));
         };
         this.coordinateCount = builder.coordinateIndices.size();
     }
@@ -183,7 +183,7 @@ public final class BatchedSpline {
         }
         final Arena arena = Arena.ofAuto();
         final MemorySegment output = arena.allocate(Math.max(CACHE_LINE, coordinateBytes(count)), CACHE_LINE);
-        return new NativeFill(program.bind(coordinates.clone(), Math.ceilDiv(count, LANES), output), output, count);
+        return new NativeFill(program.bind(coordinates.clone(), count, output), output, count);
     }
 
     /**
@@ -203,7 +203,7 @@ public final class BatchedSpline {
             throw new IllegalArgumentException("Sample count must be nonnegative");
         }
         final Workspace workspace = prepareWorkspace(count, coordinateInputs);
-        return new NativeFill(workspace.bound(Math.ceilDiv(count, LANES)), workspace.output, count);
+        return new NativeFill(workspace.bound(count), workspace.output, count);
     }
 
     private Workspace prepareWorkspace(int count, float[][] coordinateInputs) {
@@ -213,24 +213,29 @@ public final class BatchedSpline {
         return workspace;
     }
 
+    /**
+     * Samples a coordinate or output buffer has room for: whole batches of the generated kernel
+     * ({@value AsmSplineKernel#BATCH}), which also covers the C kernels' groups of {@value #LANES}.
+     */
     public static int paddedCoordinateLength(int count) {
-        return Math.multiplyExact(Math.ceilDiv(count, LANES), LANES);
+        return Math.multiplyExact(Math.ceilDiv(count, AsmSplineKernel.BATCH), AsmSplineKernel.BATCH);
     }
 
     static int knotTableStride(int knotCount) {
         // A NodeMulti gather at the last knot also reads the adjacent padding float.
-        return paddedCoordinateLength(knotCount + (knotCount > 2 * LANES ? 1 : 0));
+        final int knots = knotCount + (knotCount > 2 * LANES ? 1 : 0);
+        return Math.ceilDiv(knots, LANES) * LANES;
     }
 
     private void fill(int count, MemorySegment output, Workspace workspace) {
         if (count == 0) return;
-        fillNative(workspace, Math.ceilDiv(count, LANES));
+        fillNative(workspace, count);
         MemorySegment.copy(workspace.output, 0, output, 0, (long) count * Float.BYTES);
     }
 
-    private void fillNative(Workspace workspace, int groupCount) {
-        if (groupCount != 0) {
-            workspace.bound(groupCount).fill();
+    private void fillNative(Workspace workspace, int count) {
+        if (count != 0) {
+            workspace.bound(count).fill();
         }
     }
 
@@ -269,7 +274,8 @@ public final class BatchedSpline {
 
     /** A compiled spline; bound to its inputs and output once, then filled any number of times. */
     private interface Program {
-        Bound bind(MemorySegment[] coordinates, int groupCount, MemorySegment output);
+        /** {@code count} samples of the coordinates into the output. */
+        Bound bind(MemorySegment[] coordinates, int count, MemorySegment output);
     }
 
     /** One program with its inputs and output. Use from one thread at a time. */
@@ -303,7 +309,7 @@ public final class BatchedSpline {
         private static final VarHandle STOP = ValueLayout.JAVA_INT.varHandle();
 
         @Override
-        public Bound bind(MemorySegment[] coordinates, int groupCount, MemorySegment output) {
+        public Bound bind(MemorySegment[] coordinates, int count, MemorySegment output) {
             final Arena arena = Arena.ofAuto();
             final MemorySegment pointers = arena.allocate(ValueLayout.ADDRESS, Math.max(1, coordinates.length));
             for (int i = 0; i < coordinates.length; i++) pointers.setAtIndex(ValueLayout.ADDRESS, i, coordinates[i]);
@@ -315,14 +321,14 @@ public final class BatchedSpline {
             return new Bound() {
                 @Override
                 public void fill() {
-                    fill.fill(pointers, groupCount, output, tables, scratch);
+                    fill.fill(pointers, count, output, tables, scratch);
                 }
 
                 @Override
                 public long repeat(MemorySegment stop) {
                     long completed = 0;
                     while ((int) STOP.getVolatile(stop, 0L) == 0) {
-                        fill.fill(pointers, groupCount, output, tables, scratch);
+                        fill.fill(pointers, count, output, tables, scratch);
                         completed++;
                     }
                     java.lang.ref.Reference.reachabilityFence(keep);
@@ -334,7 +340,8 @@ public final class BatchedSpline {
 
     private record SpecializedProgram(BatchedSplineSpecializer.Kernel kernel) implements Program {
         @Override
-        public Bound bind(MemorySegment[] coordinateSegments, int groupCount, MemorySegment output) {
+        public Bound bind(MemorySegment[] coordinateSegments, int count, MemorySegment output) {
+            final int groupCount = Math.ceilDiv(count, LANES);
             final MemorySegment coordinates = contiguous(coordinateSegments, groupCount);
             return new Bound() {
                 @Override
@@ -418,7 +425,8 @@ public final class BatchedSpline {
         }
 
         @Override
-        public Bound bind(MemorySegment[] coordinateSegments, int groupCount, MemorySegment output) {
+        public Bound bind(MemorySegment[] coordinateSegments, int count, MemorySegment output) {
+            final int groupCount = Math.ceilDiv(count, LANES);
             final MemorySegment coordinates = contiguous(coordinateSegments, groupCount);
             return new Bound() {
                 @Override
@@ -668,16 +676,16 @@ public final class BatchedSpline {
         }
 
         private Bound bound;
-        private int boundGroups = -1;
+        private int boundCount = -1;
 
-        /** The program bound to this workspace for fills of {@code groupCount} groups. */
-        private Bound bound(int groupCount) {
-            if (bound == null || boundGroups != groupCount) {
+        /** The program bound to this workspace for fills of {@code count} samples. */
+        private Bound bound(int count) {
+            if (bound == null || boundCount != count) {
                 final long stride = (long) paddedCoordinateLength(capacity) * Float.BYTES;
                 final MemorySegment[] slices = new MemorySegment[owner.coordinateCount];
                 for (int i = 0; i < slices.length; i++) slices[i] = coordinates.asSlice(i * stride, stride);
-                bound = owner.program.bind(slices, groupCount, output);
-                boundGroups = groupCount;
+                bound = owner.program.bind(slices, count, output);
+                boundCount = count;
             }
             return bound;
         }

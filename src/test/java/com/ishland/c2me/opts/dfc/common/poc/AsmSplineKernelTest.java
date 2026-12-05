@@ -19,11 +19,24 @@ class AsmSplineKernelTest {
 
     private static final int[] KNOTS = {1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 23, 31, 32, 33, 40, 64, 65, 100};
 
+    /** Every shape a platform can be generated for: its widths from 128 to 512 bits, 1, 2 and 4 vectors at once. */
+    static List<AsmSplineKernel.Shape> shapes(portableasm.Platform platform) {
+        final List<AsmSplineKernel.Shape> shapes = new ArrayList<>();
+        for (int width : platform.widths(portableasm.RegisterClass.VECTOR)) {
+            if (width < 128 || width > 512) continue;
+            for (int unroll : new int[] {1, 2, 4}) shapes.add(new AsmSplineKernel.Shape(width, unroll));
+        }
+        return shapes;
+    }
+
     @Test
     void leaves() {
-        for (int knots : KNOTS) {
-            for (int seed = 0; seed < 4; seed++) {
-                check(portableasm.Platform.host(), new SplittableRandom(seed * 31L + knots), 1, knots, 1 + seed * 37, 8);
+        final portableasm.Platform host = portableasm.Platform.host();
+        for (AsmSplineKernel.Shape shape : shapes(host)) {
+            for (int knots : KNOTS) {
+                for (int seed = 0; seed < 4; seed++) {
+                    check(host, shape, new SplittableRandom(seed * 31L + knots), 1, knots, 1 + seed * 37);
+                }
             }
         }
     }
@@ -43,12 +56,15 @@ class AsmSplineKernelTest {
     }
 
     private static void graphs(portableasm.Platform platform) {
-        for (int seed = 0; seed < 300; seed++) {
-            final SplittableRandom random = new SplittableRandom(seed);
-            final int nodes = 1 + random.nextInt(12);
-            final int count = 1 + random.nextInt(300);
-            final int batch = 1 + random.nextInt(8);
-            check(platform, random, nodes, -1, count, batch);
+        for (AsmSplineKernel.Shape shape : shapes(platform)) {
+            System.out.println(platform + " " + shape + " -> "
+                    + AsmSplineKernel.generate(platform, randomNodes(new SplittableRandom(1), 12, -1), 12, shape, false).shape());
+            for (int seed = 0; seed < 150; seed++) {
+                final SplittableRandom random = new SplittableRandom(seed);
+                final int nodes = 1 + random.nextInt(12);
+                final int count = 1 + random.nextInt(300);
+                check(platform, shape, random, nodes, -1, count);
+            }
         }
     }
 
@@ -66,14 +82,17 @@ class AsmSplineKernelTest {
                 portableasm.x86.X86.AVX, portableasm.x86.X86.AVX2, portableasm.x86.X86.FMA));
         final List<String> failures = new ArrayList<>();
         for (portableasm.Platform platform : targets) {
-            for (int seed = 0; seed < 100; seed++) {
-                final SplittableRandom random = new SplittableRandom(seed);
-                final Node[] nodes = randomNodes(random, 1 + random.nextInt(12), -1);
-                try {
-                    AsmSplineKernel.generate(platform, nodes, nodes.length, 8, false);
-                } catch (RuntimeException e) {
-                    failures.add(platform + ": " + e);
-                    break;
+            for (AsmSplineKernel.Shape shape : shapes(platform)) {
+                for (int seed = 0; seed < 40; seed++) {
+                    final SplittableRandom random = new SplittableRandom(seed);
+                    final Node[] nodes = randomNodes(random, 1 + random.nextInt(12), -1);
+                    try {
+                        final AsmSplineKernel.Kernel kernel = AsmSplineKernel.generate(platform, nodes, nodes.length, shape, false);
+                        if (seed == 0) System.out.println(platform + " " + shape + " -> " + kernel.shape());
+                    } catch (RuntimeException e) {
+                        failures.add(platform + " " + shape + ": " + e);
+                        break;
+                    }
                 }
             }
         }
@@ -111,7 +130,8 @@ class AsmSplineKernelTest {
         return nodes;
     }
 
-    private static void check(portableasm.Platform platform, SplittableRandom random, int nodeCount, int fixedKnots, int count, int batchCount) {
+    private static void check(portableasm.Platform platform, AsmSplineKernel.Shape shape, SplittableRandom random,
+                              int nodeCount, int fixedKnots, int count) {
         final Node[] nodes = randomNodes(random, nodeCount, fixedKnots);
         int coordinateCount = 0;
         for (Node node : nodes) coordinateCount = Math.max(coordinateCount, node.coordinate() + 1);
@@ -122,7 +142,7 @@ class AsmSplineKernelTest {
             for (int i = 0; i < count; i++) values[i] = (float) (random.nextDouble() * 6 - 3);
         }
 
-        final AsmSplineKernel.Kernel kernel = AsmSplineKernel.generate(platform, nodes, nodeCount, batchCount, true);
+        final AsmSplineKernel.Kernel kernel = AsmSplineKernel.generate(platform, nodes, nodeCount, shape, true);
         try (Arena arena = Arena.ofConfined()) {
             // One cache-line aligned segment per coordinate, as the benchmark makes them.
             final MemorySegment in = arena.allocate(ValueLayout.ADDRESS, coordinateCount);
@@ -133,7 +153,7 @@ class AsmSplineKernelTest {
             }
             final MemorySegment out = arena.allocate((long) padded * Float.BYTES, 64);
             final MemorySegment scratch = arena.allocate(kernel.scratchBytes(), 64);
-            kernel.fill().fill(in, padded / 8, out, kernel.tables(), scratch);
+            kernel.fill().fill(in, count, out, kernel.tables(), scratch);
             final List<String> errors = new ArrayList<>();
             for (int i = 0; i < count; i++) {
                 final float expected = SplineModel.evaluate(nodes, nodes[nodeCount - 1], coordinates, i);
@@ -146,7 +166,7 @@ class AsmSplineKernelTest {
             if (!errors.isEmpty()) {
                 fail(errors.size() + " of " + count + " samples differ, nodes " + nodeCount + " knots "
                         + Arrays.stream(nodes).map(n -> n.locations().length + (n.hasChildren() ? "c" : "")).toList()
-                        + " batch " + batchCount + ": " + errors.subList(0, Math.min(5, errors.size())));
+                        + " " + kernel.shape() + ": " + errors.subList(0, Math.min(5, errors.size())));
             }
         }
         assertEquals(0, 0);

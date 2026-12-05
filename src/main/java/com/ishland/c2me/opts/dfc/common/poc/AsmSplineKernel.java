@@ -27,13 +27,13 @@ import java.util.Deque;
 import java.util.List;
 
 import static portableasm.DataType.F32_V;
-import static portableasm.DataType.I32_S;
 import static portableasm.DataType.I32_V;
 import static portableasm.DataType.I64_S;
 
 /**
  * Generates the batched spline evaluator for one scheduled graph with portable-asm, for the
- * host it runs on: x86-64 with AVX2, AArch64 with SVE, or RISC-V with the vector extension.
+ * host it runs on: x86-64 with AVX2 or AVX-512, AArch64 with SVE, or RISC-V with the vector
+ * extension.
  *
  * <p>The code computes what {@code fill_spline_graph} in {@code batched_spline_graph.h}
  * does, with every node's knot count, table layout and children fixed when it is
@@ -43,33 +43,80 @@ import static portableasm.DataType.I64_S;
  * "below the first knot", children are requested through a bit per knot rather than per
  * child, and a table of more than two vectors is read by a gather for every lookup.
  *
+ * <p>The samples are taken in batches of {@value #BATCH}, node by node as the C kernel does, and
+ * within a batch in steps of {@link Shape#width} bits times {@link Shape#unroll}: that many vectors
+ * are in flight at once, each of their operations emitted side by side, so the chains of
+ * dependent instructions (the bisection, the division) of different vectors overlap.
+ *
  * <p>The generated function is
- * {@code void fill(const float **coordinates, long groupCount, float *output, const void *tables, void *scratch)},
- * with one pointer per coordinate: each its own segment, read where it is.
- * The tables are made by {@link #tables}; the scratch area must hold {@link #scratchBytes} bytes.
+ * {@code void fill(const float **coordinates, long count, float *output, const void *tables, void *scratch)},
+ * with one pointer per coordinate: each its own segment, read where it is. Coordinates and
+ * output must have room for {@code count} rounded up to {@value #BATCH}. The tables are made by
+ * {@link #tables}; the scratch area must hold {@link Kernel#scratchBytes} bytes.
  */
 final class AsmSplineKernel {
 
-    static final int LANES = BatchedSpline.LANES;
-    private static final int RESULT_STRIDE = 64;
-    private static final int GROUP_BYTES = LANES * Float.BYTES;
+    /** Samples in a batch: the stride of a result slot and of a bucket row. */
+    static final int BATCH = 64;
 
     // Shared constants at the start of the tables, one 32-bit word each.
     private static final int C_ONE = 0, C_MINUS_ONE = 1, C_ONE_F = 2, C_SIGN = 3, C_ZERO = 4,
-            C_SLOT_BITS = 5, C_31 = 6, C_LANES = 7, C_HALF = 8, C_ONES = 9;
+            C_SLOT_BITS = 5, C_31 = 6, C_STEP = 7, C_LANES = 8, C_ONES = 9;
+    /** {@code u * lanes} for each vector {@code u} of a step. */
+    private static final int C_LANE_OFFSET = 12;
     private static final int C_IOTA = 16;
-    private static final int CONSTANT_WORDS = 24;
+    private static final int CONSTANT_WORDS = 32;
     // Per node, before its three tables: the last knot as an int, and the first location
     // (minus infinity for a node of 256 knots, as first_location() has it).
     private static final int K_LAST = 0, K_FIRST = 1;
-    private static final int NODE_HEADER_WORDS = LANES;
+    private static final int NODE_HEADER_WORDS = 16;
+    /** Every table is padded to whole vectors of the widest width, 16 floats. */
+    private static final int TABLE_ALIGN = 16;
 
     static final FunctionDescriptor DESCRIPTOR = FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
             ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS);
 
+    /**
+     * How the samples are walked: vectors of {@code width} bits, {@code unroll} of them at once.
+     * Their product, in floats, divides {@value #BATCH}.
+     */
+    record Shape(int width, int unroll) {
+        Shape {
+            if (width != 128 && width != 256 && width != 512) throw new IllegalArgumentException("width " + width);
+            if (unroll != 1 && unroll != 2 && unroll != 4) throw new IllegalArgumentException("unroll " + unroll);
+        }
+
+        int lanes() {
+            return width / 32;
+        }
+
+        int step() {
+            return lanes() * unroll;
+        }
+
+        /**
+         * The shape for this platform: {@code -Dc2me.dfc.asm.width} (128, 256 or 512) or else the
+         * widest vectors up to 512 bits, and {@code -Dc2me.dfc.asm.unroll} (1, 2 or 4) or else 1.
+         */
+        static Shape configured(Platform platform) {
+            final String w = System.getProperty("c2me.dfc.asm.width");
+            int width;
+            if (w != null) {
+                width = Integer.parseInt(w);
+            } else {
+                width = 0;
+                for (int candidate : platform.widths(RegisterClass.VECTOR)) {
+                    if (candidate >= 128 && candidate <= 512 && candidate > width) width = candidate;
+                }
+                if (width == 0) throw new UnsupportedOperationException(platform + " has no vector registers of 128 to 512 bits");
+            }
+            return new Shape(width, Integer.getInteger("c2me.dfc.asm.unroll", 1));
+        }
+    }
+
     /** How a generated kernel is called; made by {@link NativeCode#bind}, so its handle is a constant. */
     interface Fill {
-        void fill(MemorySegment coordinates, long groupCount, MemorySegment output, MemorySegment tables,
+        void fill(MemorySegment coordinates, long count, MemorySegment output, MemorySegment tables,
                   MemorySegment scratch);
     }
 
@@ -78,10 +125,10 @@ final class AsmSplineKernel {
         private static final MethodHandle KERNEL = NativeCode.constant(MethodHandles.lookup());
 
         @Override
-        public void fill(MemorySegment coordinates, long groupCount, MemorySegment output, MemorySegment tables,
+        public void fill(MemorySegment coordinates, long count, MemorySegment output, MemorySegment tables,
                          MemorySegment scratch) {
             try {
-                KERNEL.invokeExact(coordinates, groupCount, output, tables, scratch);
+                KERNEL.invokeExact(coordinates, count, output, tables, scratch);
             } catch (Throwable cause) {
                 throw new AssertionError("Generated spline fill failed", cause);
             }
@@ -89,16 +136,30 @@ final class AsmSplineKernel {
     }
 
     /** A generated kernel with its tables. */
-    record Kernel(Fill fill, MemorySegment tables, long scratchBytes, byte[] code, String listing) {}
+    record Kernel(Fill fill, MemorySegment tables, long scratchBytes, Shape shape, byte[] code, String listing) {}
+
+    /** Values of a step: one register per vector in flight, or one shared by all (a constant, a table). */
+    private static final class V {
+        final Register[] r;
+
+        V(Register... r) {
+            this.r = r;
+        }
+
+        Register at(int u) {
+            return r[r.length == 1 ? 0 : u];
+        }
+    }
 
     private final Platform platform;
     private final Node[] nodes;
     private final int slotCount;
-    private final int batchCount;
+    private final Shape shape;
     private final Assembler asm;
     private final int width;
     private final int lanes;
-    private final int parts;
+    private final int unroll;
+    private final int step;
     private final boolean vectorMasks;
     private final DataType permuteType;
     private final int[] nodeOffsets;
@@ -107,41 +168,36 @@ final class AsmSplineKernel {
     private final int tableWords;
 
     // Integer registers.
-    private Register coordinates, groupCount, output, tables, scratch;
-    private Register done, stride, requested, groups, count, in, out, aux, t0, t1;
+    private Register coordinates, sampleCount, output, tables, scratch;
+    private Register done, requested, steps, count, in, out, aux, t0, t1;
     private Register clobber;        // for constants that do not encode, where registers allow
     // Vector registers.
     private final Deque<Register> freeVectors = new ArrayDeque<>();
-    private final List<Register> usedVectors = new ArrayList<>();
     private Register maskReg;        // the governing mask on platforms whose masks are not vectors
-    private Register gatherMask;     // all lanes, for gathers
     private Register ones, zeros;    // resident on platforms whose masks are not vectors
-    private int frame;
     private List<Register> savedGprs = List.of();
+    private List<Register> savedVectors = List.of();
 
-    private AsmSplineKernel(Platform platform, Node[] nodes, int slotCount, int batchCount) {
+    private AsmSplineKernel(Platform platform, Node[] nodes, int slotCount, Shape shape) {
         this.platform = platform;
         this.nodes = nodes;
         this.slotCount = slotCount;
-        this.batchCount = batchCount;
+        this.shape = shape;
         this.asm = Assembler.of(platform);
-
-        // The vector width: at most 256 bits, so one register holds at most a group of eight.
-        int chosen = 0;
-        for (int w : platform.widths(RegisterClass.VECTOR)) {
-            if (w <= 256 && w >= 128 && w > chosen) chosen = w;
+        this.width = shape.width();
+        this.lanes = shape.lanes();
+        this.unroll = shape.unroll();
+        this.step = shape.step();
+        if (!platform.widths(RegisterClass.VECTOR).contains(width)) {
+            throw new UnsupportedOperationException(platform + " has no vector registers of " + width + " bits");
         }
-        if (chosen == 0) throw new UnsupportedOperationException(platform + " has no vector registers of 128 or 256 bits");
-        this.width = chosen;
-        this.lanes = chosen / 32;
-        this.parts = LANES / lanes;
 
         allocateRegisters();
         // Where the lane width is machine state (RISC-V), everything below works on 32-bit lanes.
         asm.lanes(F32_V, t0);
         chooseMask();
-        final Register v0 = freeVectors.toArray(Register[]::new)[0], v1 = freeVectors.toArray(Register[]::new)[1],
-                v2 = freeVectors.toArray(Register[]::new)[2];
+        final Register[] probe = freeVectors.toArray(Register[]::new);
+        final Register v0 = probe[0], v1 = probe[1], v2 = probe[2];
         this.vectorMasks = asm.can(Ops.cmpGt(F32_V), v0, v1, v2) && asm.can(Ops.select(F32_V), v0, v1, v2, v0);
         if (!vectorMasks) {
             if (maskReg == null) throw new UnsupportedOperationException(platform + " has no mask to select with");
@@ -150,7 +206,7 @@ final class AsmSplineKernel {
         }
         if (asm.can(Ops.permute(F32_V), v0, v1, v2)) permuteType = F32_V;
         else if (asm.can(Ops.permute(I32_V), v0, v1, v2)) permuteType = I32_V;
-        else throw new UnsupportedOperationException(platform + " cannot permute 32-bit lanes");
+        else throw new UnsupportedOperationException(platform + " cannot permute 32-bit lanes at " + width + " bits");
 
         // Tables: the constants, then for each node a header and three tables.
         nodeOffsets = new int[nodes.length];
@@ -159,7 +215,7 @@ final class AsmSplineKernel {
         int rows = 0;
         for (Node node : nodes) {
             nodeOffsets[node.id()] = words;
-            words += NODE_HEADER_WORDS + 3 * BatchedSpline.knotTableStride(node.locations().length);
+            words += NODE_HEADER_WORDS + 3 * tableStride(node.locations().length);
             bucketRows[node.id()] = node.hasChildren() && node.locations().length > 1 ? rows++ : -1;
         }
         this.tableWords = words;
@@ -179,15 +235,16 @@ final class AsmSplineKernel {
         return host;
     }
 
-    static Kernel generate(Node[] executionOrder, int slotCount, int batchCount) {
-        final Kernel kernel = generate(target(), executionOrder, slotCount, batchCount, true);
+    static Kernel generate(Node[] executionOrder, int slotCount) {
+        final Platform platform = target();
+        final Kernel kernel = generate(platform, executionOrder, slotCount, Shape.configured(platform), true);
         dump(kernel, "host", executionOrder.length);
-        final Platform host = Platform.host();
-        if (System.getProperty("c2me.dfc.asm.dump") != null && host.has(portableasm.x86.X86.AVX2)) {
+        if (System.getProperty("c2me.dfc.asm.dump") != null && Platform.host().has(portableasm.x86.X86.AVX2)) {
             // The x86-64-v3 code clang is given, for comparing listings.
             final Platform avx2 = Platform.of(portableasm.Isa.X86_64, portableasm.Os.LINUX, portableasm.x86.X86.AVX,
                     portableasm.x86.X86.AVX2, portableasm.x86.X86.FMA, portableasm.x86.X86.BMI2);
-            dump(generate(avx2, executionOrder, slotCount, batchCount, false), "avx2", executionOrder.length);
+            dump(generate(avx2, executionOrder, slotCount, new Shape(256, kernel.shape().unroll()), false), "avx2",
+                    executionOrder.length);
         }
         return kernel;
     }
@@ -206,9 +263,22 @@ final class AsmSplineKernel {
         }
     }
 
-    static Kernel generate(Platform platform, Node[] executionOrder, int slotCount, int batchCount, boolean link) {
-        final AsmSplineKernel generator = new AsmSplineKernel(platform, executionOrder, slotCount, batchCount);
-        generator.emitFunction();
+    /**
+     * Generates for {@code shape}, or with half its unroll where that many vectors in flight do
+     * not fit the registers.
+     */
+    static Kernel generate(Platform platform, Node[] executionOrder, int slotCount, Shape shape, boolean link) {
+        AsmSplineKernel generator;
+        while (true) {
+            try {
+                generator = new AsmSplineKernel(platform, executionOrder, slotCount, shape);
+                generator.emitFunction();
+                break;
+            } catch (OutOfRegisters e) {
+                if (shape.unroll() == 1) throw e;
+                shape = new Shape(shape.width(), shape.unroll() / 2);
+            }
+        }
         final byte[] code = generator.asm.toByteArray();
         final MemorySegment tables = generator.tables(Arena.ofAuto());
         Fill fill = null;
@@ -217,17 +287,28 @@ final class AsmSplineKernel {
                     DESCRIPTOR);
             fill = NativeCode.bind(MethodHandles.lookup(), FillCall.class, handle);
         }
-        return new Kernel(fill, tables, generator.scratchBytes(), code, generator.asm.listing());
+        return new Kernel(fill, tables, generator.scratchBytes(), shape, code, generator.asm.listing());
+    }
+
+    /** Too many vectors in flight for the registers. */
+    static final class OutOfRegisters extends UnsupportedOperationException {
+        OutOfRegisters(String message) {
+            super(message);
+        }
     }
 
     // ---- layout ----
 
-    private long resultsBytes() {
-        return (long) Math.max(1, slotCount) * RESULT_STRIDE * Float.BYTES;
+    private static int tableStride(int knots) {
+        return Math.ceilDiv(knots, TABLE_ALIGN) * TABLE_ALIGN;
     }
 
-    private long bucketStrideBytes() {
-        return (long) batchCount * GROUP_BYTES;
+    private long resultsBytes() {
+        return (long) Math.max(1, slotCount) * BATCH * Float.BYTES;
+    }
+
+    private static long bucketStrideBytes() {
+        return (long) BATCH * Integer.BYTES;
     }
 
     private long bucketsOffset() {
@@ -239,7 +320,7 @@ final class AsmSplineKernel {
     }
 
     private long scratchBytes() {
-        return reduceOffset() + 8L * LANES * Integer.BYTES;
+        return reduceOffset() + 16L * Integer.BYTES;
     }
 
     private MemorySegment tables(Arena arena) {
@@ -249,16 +330,17 @@ final class AsmSplineKernel {
         t.setAtIndex(ValueLayout.JAVA_FLOAT, C_ONE_F, 1.0f);
         t.setAtIndex(ValueLayout.JAVA_INT, C_SIGN, 0x8000_0000);
         t.setAtIndex(ValueLayout.JAVA_INT, C_ZERO, 0);
-        t.setAtIndex(ValueLayout.JAVA_INT, C_SLOT_BITS, (RESULT_STRIDE - 1) << 6);
+        t.setAtIndex(ValueLayout.JAVA_INT, C_SLOT_BITS, (BATCH - 1) << 6);
         t.setAtIndex(ValueLayout.JAVA_INT, C_31, 31);
-        t.setAtIndex(ValueLayout.JAVA_INT, C_LANES, LANES);
-        t.setAtIndex(ValueLayout.JAVA_INT, C_HALF, lanes);
+        t.setAtIndex(ValueLayout.JAVA_INT, C_STEP, step);
+        t.setAtIndex(ValueLayout.JAVA_INT, C_LANES, lanes);
         t.setAtIndex(ValueLayout.JAVA_INT, C_ONES, -1);
-        for (int i = 0; i < LANES; i++) t.setAtIndex(ValueLayout.JAVA_INT, C_IOTA + i, i);
+        for (int u = 0; u < 4; u++) t.setAtIndex(ValueLayout.JAVA_INT, C_LANE_OFFSET + u, u * lanes);
+        for (int i = 0; i < 16; i++) t.setAtIndex(ValueLayout.JAVA_INT, C_IOTA + i, i);
         for (Node node : nodes) {
             final int base = nodeOffsets[node.id()];
             final int n = node.locations().length;
-            final int stride = BatchedSpline.knotTableStride(n);
+            final int stride = tableStride(n);
             t.setAtIndex(ValueLayout.JAVA_INT, base + K_LAST, n - 1);
             t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_FIRST,
                     n - 1 == 255 ? Float.NEGATIVE_INFINITY : node.locations()[0]);
@@ -277,11 +359,11 @@ final class AsmSplineKernel {
     }
 
     private int derivativesWord(Node node) {
-        return locationsWord(node) + BatchedSpline.knotTableStride(node.locations().length);
+        return locationsWord(node) + tableStride(node.locations().length);
     }
 
     private int endpointsWord(Node node) {
-        return locationsWord(node) + 2 * BatchedSpline.knotTableStride(node.locations().length);
+        return locationsWord(node) + 2 * tableStride(node.locations().length);
     }
 
     // ---- registers ----
@@ -289,14 +371,14 @@ final class AsmSplineKernel {
     private void allocateRegisters() {
         final Abi abi = platform.abi();
         coordinates = abi.arg(0);
-        groupCount = abi.arg(1);
+        sampleCount = abi.arg(1);
         output = abi.arg(2);
         tables = abi.arg(3);
         if (!(abi.argument(4) instanceof Register s)) {
             throw new UnsupportedOperationException(platform + " passes the fifth argument on the stack");
         }
         scratch = s;
-        final List<Register> args = List.of(coordinates, groupCount, output, tables, scratch);
+        final List<Register> args = List.of(coordinates, sampleCount, output, tables, scratch);
         final List<Register> gprs = new ArrayList<>();
         for (Register r : abi.scratch(RegisterClass.GPR, 64)) {
             if (args.stream().noneMatch(r::aliases)) gprs.add(r);
@@ -305,8 +387,8 @@ final class AsmSplineKernel {
         for (Register r : abi.saved(RegisterClass.GPR, 64)) {
             if (args.stream().noneMatch(r::aliases) && !r.aliases(platform.stackPointer())) preserved.add(r);
         }
-        // Ten registers, and an eleventh for constants that do not encode where there is one.
-        final int needed = 10;
+        // Nine registers, and a tenth for constants that do not encode where there is one.
+        final int needed = 9;
         final List<Register> candidates = new ArrayList<>(gprs);
         candidates.addAll(preserved);
         if (candidates.size() < needed) throw new UnsupportedOperationException(platform + " has too few integer registers");
@@ -315,72 +397,82 @@ final class AsmSplineKernel {
         for (Register r : chosen) if (preserved.contains(r)) toSave.add(r);
         savedGprs = toSave;
         done = chosen.get(0);
-        stride = chosen.get(1);
-        requested = chosen.get(2);
-        groups = chosen.get(3);
-        count = chosen.get(4);
-        in = chosen.get(5);
-        out = chosen.get(6);
-        aux = chosen.get(7);
-        t0 = chosen.get(8);
-        t1 = chosen.get(9);
+        requested = chosen.get(1);
+        steps = chosen.get(2);
+        count = chosen.get(3);
+        in = chosen.get(4);
+        out = chosen.get(5);
+        aux = chosen.get(6);
+        t0 = chosen.get(7);
+        t1 = chosen.get(8);
         if (chosen.size() > needed) clobber = chosen.get(needed);
 
-        // Vector registers: only those the caller does not expect preserved.
-        final List<Register> vectors = new ArrayList<>(abi.scratch(RegisterClass.VECTOR, width));
-        if (vectors.isEmpty()) {
-            for (Register r : platform.registers(RegisterClass.VECTOR, width)) {
-                if (abi.preservedBits(r) == 0) vectors.add(r);
-            }
+        // Vector registers: those the caller does not expect preserved first, then the others,
+        // which the frame saves and restores (AArch64's v8-v15), so that several vectors can be
+        // in flight.
+        final List<Register> vectors = new ArrayList<>();
+        final List<Register> preservedVectors = new ArrayList<>();
+        for (Register r : platform.registers(RegisterClass.VECTOR, width)) {
+            if (abi.preservedBits(r) == 0) vectors.add(r);
+            else preservedVectors.add(r);
         }
+        vectors.addAll(preservedVectors);
+        savedVectors = preservedVectors;
         freeVectors.addAll(vectors);
     }
 
     /** The mask an instruction is governed by, chosen once the lane width is set. */
     private void chooseMask() {
-        // The mask an instruction is governed by: a register of its own where masks have one,
-        // else (RISC-V) a vector register, taken away from the vectors.
-        final List<Register> masks = platform.registers(RegisterClass.MASK, platform.widths(RegisterClass.MASK).isEmpty()
-                ? 0 : platform.widths(RegisterClass.MASK).getFirst());
-        if (!masks.isEmpty()) {
-            final Register probe = freeVectors.toArray(Register[]::new)[1];
-            Register m = null;
+        // A register of its own where masks have one, else (RISC-V) a vector register, taken
+        // away from the vectors.
+        final List<Integer> maskWidths = platform.widths(RegisterClass.MASK);
+        if (maskWidths.isEmpty()) return;
+        final List<Register> masks = platform.registers(RegisterClass.MASK, maskWidths.getFirst());
+        final Register probe = freeVectors.toArray(Register[]::new)[1];
+        Register m = null;
+        for (Register candidate : masks) {
+            if (asm.can(Ops.maskAll(F32_V), candidate) && asm.can(Ops.select(F32_V), probe, candidate, probe, probe)) {
+                m = candidate;
+                break;
+            }
+        }
+        if (m == null) {
             for (Register candidate : masks) {
-                if (asm.can(Ops.maskAll(F32_V), candidate) && asm.can(Ops.select(F32_V), probe, candidate, probe, probe)) {
+                if (asm.can(Ops.maskAll(F32_V), candidate)) {
                     m = candidate;
                     break;
                 }
             }
-            if (m == null) {
-                for (Register candidate : masks) {
-                    if (asm.can(Ops.maskAll(F32_V), candidate)) {
-                        m = candidate;
-                        break;
-                    }
-                }
-            }
-            maskReg = m;
         }
+        maskReg = m;
         if (maskReg != null) {
-            final Register m = maskReg;
-            freeVectors.removeIf(r -> r.aliases(m));
+            final Register mask = maskReg;
+            freeVectors.removeIf(r -> r.aliases(mask));
         }
     }
 
     private Register takeVector() {
         final Register r = freeVectors.pollFirst();
-        if (r == null) throw new UnsupportedOperationException(platform + ": out of vector registers");
-        usedVectors.add(r);
+        if (r == null) throw new OutOfRegisters(platform + ": out of vector registers at " + shape);
         return r;
     }
 
-    private void release(Register... registers) {
-        for (Register r : registers) {
-            if (r != null) {
-                usedVectors.remove(r);
-                freeVectors.addFirst(r);
-            }
+    /** A value for every vector in flight. */
+    private V take() {
+        final Register[] r = new Register[unroll];
+        for (int u = 0; u < unroll; u++) r[u] = takeVector();
+        return new V(r);
+    }
+
+    private void release(V... values) {
+        for (V v : values) {
+            if (v == null) continue;
+            for (Register r : v.r) freeVectors.addFirst(r);
         }
+    }
+
+    private void release(Register r) {
+        freeVectors.addFirst(r);
     }
 
     // ---- small helpers over the assembler ----
@@ -400,10 +492,11 @@ final class AsmSplineKernel {
         }
     }
 
-    private Register constant(int word) {
+    /** A constant, one register shared by every vector in flight. */
+    private V constant(int word) {
         final Register r = takeVector();
         broadcastWord(r, word);
-        return r;
+        return new V(r);
     }
 
     private void loadVector(Register dst, Register base, long disp) {
@@ -426,6 +519,15 @@ final class AsmSplineKernel {
         }
     }
 
+    /** Each vector in flight from its place in the step: {@code base + disp + u * vector bytes}. */
+    private void load(V dst, Register base, long disp) {
+        for (int u = 0; u < unroll; u++) loadVector(dst.at(u), base, disp + (long) u * lanes * Float.BYTES);
+    }
+
+    private void store(Register base, long disp, V src) {
+        for (int u = 0; u < unroll; u++) storeVector(base, disp + (long) u * lanes * Float.BYTES, src.at(u));
+    }
+
     /** {@code dst = src + imm}, with a register for the constant where it does not encode. */
     private void addImm(Register dst, Register src, long imm) {
         if (asm.can(Ops.addImm(I64_S), dst, src, Imm.of(imm)) || clobber == null) {
@@ -435,59 +537,73 @@ final class AsmSplineKernel {
         }
     }
 
-    private void fadd(Register d, Register a, Register b) { emit(Ops.add(F32_V), d, a, b); }
-    private void fsub(Register d, Register a, Register b) { emit(Ops.sub(F32_V), d, a, b); }
-    private void fmul(Register d, Register a, Register b) { emit(Ops.mul(F32_V), d, a, b); }
-    private void fdiv(Register d, Register a, Register b) { emit(Ops.div(F32_V), d, a, b); }
-    private void iadd(Register d, Register a, Register b) { emit(Ops.add(I32_V), d, a, b); }
-    private void isub(Register d, Register a, Register b) { emit(Ops.sub(I32_V), d, a, b); }
-    private void iand(Register d, Register a, Register b) { emit(Ops.and(I32_V), d, a, b); }
-    private void ior(Register d, Register a, Register b) { emit(Ops.or(I32_V), d, a, b); }
-    private void ixor(Register d, Register a, Register b) { emit(Ops.xor(I32_V), d, a, b); }
+    private void each(Op op, V d, V a, V b) {
+        for (int u = 0; u < unroll; u++) emit(op, d.at(u), a.at(u), b.at(u));
+    }
 
-    private void ishr(Register d, Register a, int bits) { emit(Ops.shrImm(I32_V), d, a, Imm.of(bits)); }
+    private void fadd(V d, V a, V b) { each(Ops.add(F32_V), d, a, b); }
+    private void fsub(V d, V a, V b) { each(Ops.sub(F32_V), d, a, b); }
+    private void fmul(V d, V a, V b) { each(Ops.mul(F32_V), d, a, b); }
+    private void fdiv(V d, V a, V b) { each(Ops.div(F32_V), d, a, b); }
+    private void iadd(V d, V a, V b) { each(Ops.add(I32_V), d, a, b); }
+    private void isub(V d, V a, V b) { each(Ops.sub(I32_V), d, a, b); }
+    private void iand(V d, V a, V b) { each(Ops.and(I32_V), d, a, b); }
+    private void ior(V d, V a, V b) { each(Ops.or(I32_V), d, a, b); }
+    private void ixor(V d, V a, V b) { each(Ops.xor(I32_V), d, a, b); }
 
-    private void ishl(Register d, Register a, Register count) { emit(Ops.shl(I32_V), d, a, count); }
+    private void ishr(V d, V a, int bits) {
+        for (int u = 0; u < unroll; u++) emit(Ops.shrImm(I32_V), d.at(u), a.at(u), Imm.of(bits));
+    }
 
-    /** {@code d = a & ~b}. {@code d} may be {@code a} but not {@code b} where it is emulated. */
-    private void iandNot(Register d, Register a, Register b) {
-        if (asm.can(Ops.andNot(I32_V), d, a, b)) {
-            emit(Ops.andNot(I32_V), d, a, b);
+    private void ishl(V d, V a, V count) { each(Ops.shl(I32_V), d, a, count); }
+
+    /** {@code d = a & ~b}. */
+    private void iandNot(V d, V a, V b) {
+        if (asm.can(Ops.andNot(I32_V), d.at(0), a.at(0), b.at(0))) {
+            each(Ops.andNot(I32_V), d, a, b);
         } else {
-            final Register nb = takeVector();
-            ixor(nb, b, ones);
+            final V nb = take();
+            ixor(nb, b, new V(ones));
             iand(d, a, nb);
             release(nb);
         }
     }
 
     /** A compare whose result is a vector: all ones where it holds. */
-    private void compare(Op op, Register d, Register a, Register b) {
-        if (vectorMasks || asm.can(op, d, a, b)) {
-            emit(op, d, a, b);
+    private void compare(Op op, V d, V a, V b) {
+        if (vectorMasks) {
+            each(op, d, a, b);
         } else {
-            emit(op, maskReg, a, b);
-            emit(Ops.select(F32_V), d, maskReg, ones, zeros);
+            for (int u = 0; u < unroll; u++) {
+                emit(op, maskReg, a.at(u), b.at(u));
+                emit(Ops.select(F32_V), d.at(u), maskReg, ones, zeros);
+            }
         }
     }
 
     /** {@code d = a < b} on floats, false with a NaN. */
-    private void fless(Register d, Register a, Register b) { compare(Ops.cmpGt(F32_V), d, b, a); }
+    private void fless(V d, V a, V b) { compare(Ops.cmpGt(F32_V), d, b, a); }
 
-    private void fequal(Register d, Register a, Register b) { compare(Ops.cmpEq(F32_V), d, a, b); }
+    private void fequal(V d, V a, V b) { compare(Ops.cmpEq(F32_V), d, a, b); }
 
-    private void iequal(Register d, Register a, Register b) { compare(Ops.cmpEq(I32_V), d, a, b); }
+    private void iequal(V d, V a, V b) { compare(Ops.cmpEq(I32_V), d, a, b); }
 
-    private void igreater(Register d, Register a, Register b) { compare(Ops.cmpGt(I32_V), d, a, b); }
+    private void igreater(V d, V a, V b) { compare(Ops.cmpGt(I32_V), d, a, b); }
 
     /** {@code d = mask ? a : b} with a mask made by {@link #compare}. */
-    private void select(Register d, Register mask, Register a, Register b) {
-        if (vectorMasks) {
-            emit(Ops.select(F32_V), d, mask, a, b);
-        } else {
-            emit(Ops.cmpGt(I32_V), maskReg, zeros, mask);
-            emit(Ops.select(F32_V), d, maskReg, a, b);
+    private void select(V d, V mask, V a, V b) {
+        for (int u = 0; u < unroll; u++) {
+            if (vectorMasks) {
+                emit(Ops.select(F32_V), d.at(u), mask.at(u), a.at(u), b.at(u));
+            } else {
+                emit(Ops.cmpGt(I32_V), maskReg, zeros, mask.at(u));
+                emit(Ops.select(F32_V), d.at(u), maskReg, a.at(u), b.at(u));
+            }
         }
+    }
+
+    private void move(V d, V s) {
+        for (int u = 0; u < unroll; u++) emit(Ops.mov(F32_V), d.at(u), s.at(u));
     }
 
     // ---- table lookups ----
@@ -514,21 +630,21 @@ final class AsmSplineKernel {
         }
 
         void close() {
-            if (resident != null) release(resident);
+            if (resident != null) for (Register r : resident) release(r);
         }
     }
 
     /** {@code d = table[index]}, for the lanes' indexes in {@code index}. {@code d} is not {@code index}. */
-    private void lookup(Register d, Table table, Register index) {
+    private void lookup(V d, Table table, V index) {
         if (table.knots <= lanes) {
             permuteFrom(d, table, 0, index);
         } else if (table.knots <= 2 * lanes) {
-            final Register half = constant(C_HALF), shifted = takeVector(), low = takeVector();
+            final V half = constant(C_LANES), shifted = take(), low = take();
             // Lanes whose index is in the first vector: index < lanes.
             igreater(low, half, index);
             isub(shifted, index, half);
             release(half);
-            final Register high = takeVector();
+            final V high = take();
             permuteFrom(high, table, 1, shifted);
             permuteFrom(d, table, 0, index);
             select(d, low, d, high);
@@ -538,48 +654,51 @@ final class AsmSplineKernel {
         }
     }
 
-    private void permuteFrom(Register d, Table table, int vector, Register index) {
+    private void permuteFrom(V d, Table table, int vector, V index) {
         if (table.resident != null) {
-            emit(Ops.permute(permuteType), d, table.resident[vector], index);
+            for (int u = 0; u < unroll; u++) emit(Ops.permute(permuteType), d.at(u), table.resident[vector], index.at(u));
             return;
         }
         final long disp = (long) (table.word + vector * lanes) * Float.BYTES;
         final Mem m = Mem.of(tables, disp);
-        if (asm.can(Ops.permute(permuteType), d, m, index)) {
-            emit(Ops.permute(permuteType), d, m, index);
+        if (asm.can(Ops.permute(permuteType), d.at(0), m, index.at(0))) {
+            for (int u = 0; u < unroll; u++) emit(Ops.permute(permuteType), d.at(u), m, index.at(u));
         } else {
-            // The table goes through d where the permute may overwrite its source (not RISC-V's vrgather).
-            final Register t = d == index || !asm.can(Ops.permute(permuteType), d, d, index) ? takeVector() : d;
+            // The table in a register of its own, loaded once for every vector in flight.
+            final Register t = takeVector();
             loadVector(t, tables, disp);
-            emit(Ops.permute(permuteType), d, t, index);
-            if (t != d) release(t);
+            for (int u = 0; u < unroll; u++) emit(Ops.permute(permuteType), d.at(u), t, index.at(u));
+            release(t);
         }
     }
 
     /** {@code d[i] = *(float *)(base + byteOffset + index[i] * 4)}; {@code d} is not {@code index}. */
-    private void gatherFrom(Register d, Register base, long byteOffset, Register index) {
+    private void gatherFrom(V d, Register base, long byteOffset, V index) {
+        final Register probe = d.at(0);
         // The mask register where the gather takes one at this width, else a vector (AVX2).
         final boolean maskRegister = maskReg != null && asm.can(Ops.maskAll(F32_V), maskReg)
-                && (asm.can(Ops.gather(F32_V), d, maskReg, Mem.of(t1, index, 4))
-                    || asm.can(Ops.gather(F32_V), d, maskReg, Mem.of(t1, index, 1)));
+                && (asm.can(Ops.gather(F32_V), probe, maskReg, Mem.of(t1, index.at(0), 4))
+                    || asm.can(Ops.gather(F32_V), probe, maskReg, Mem.of(t1, index.at(0), 1)));
         final Register mask = maskRegister ? maskReg : takeVector();
-        Register offsets = index;
+        V offsets = index;
         int scale = 4;
-        if (!asm.can(Ops.gather(F32_V), d, mask, Mem.of(t1, index, 4))) {
+        if (!asm.can(Ops.gather(F32_V), probe, mask, Mem.of(t1, index.at(0), 4))) {
             // Byte offsets, where the gather does not scale its index (RISC-V).
-            offsets = takeVector();
-            final Register two = constant(C_ONE);
+            offsets = take();
+            final V two = constant(C_ONE);
             iadd(two, two, two);
             ishl(offsets, index, two);
             release(two);
             scale = 1;
-            if (!asm.can(Ops.gather(F32_V), d, mask, Mem.of(t1, offsets, 1))) {
+            if (!asm.can(Ops.gather(F32_V), probe, mask, Mem.of(t1, offsets.at(0), 1))) {
                 throw new UnsupportedOperationException(platform + " cannot gather 32-bit lanes");
             }
         }
-        emit(Ops.maskAll(F32_V), mask);
         addImm(t1, base, byteOffset);
-        emit(Ops.gather(F32_V), d, mask, Mem.of(t1, offsets, scale));
+        for (int u = 0; u < unroll; u++) {
+            emit(Ops.maskAll(F32_V), mask);
+            emit(Ops.gather(F32_V), d.at(u), mask, Mem.of(t1, offsets.at(u), scale));
+        }
         if (offsets != index) release(offsets);
         if (!maskRegister) release(mask);
     }
@@ -587,12 +706,14 @@ final class AsmSplineKernel {
     // ---- the function ----
 
     private void emitFunction() {
-
         final Register sp = platform.stackPointer();
-        frame = (savedGprs.size() * 8 + 15) & ~15;
+        final int vectorBytes = width / 8;
+        final long vectorsAt = (savedGprs.size() * 8L + vectorBytes - 1) / vectorBytes * vectorBytes;
+        final int frame = (int) ((vectorsAt + (long) savedVectors.size() * vectorBytes + 15) & ~15);
         if (frame > 0) {
             asm.subImm(sp, sp, frame);
             for (int i = 0; i < savedGprs.size(); i++) asm.store(Mem.of(sp, 8L * i), savedGprs.get(i));
+            for (int i = 0; i < savedVectors.size(); i++) storeVector(sp, vectorsAt + (long) i * vectorBytes, savedVectors.get(i));
         }
         if (!vectorMasks) {
             broadcastWord(ones, C_ONES);
@@ -601,16 +722,18 @@ final class AsmSplineKernel {
 
         asm.loadImm(done, 0);
         final Label batch = asm.label(), exit = asm.label();
-        asm.brNonZero(groupCount, batch);
+        asm.brNonZero(sampleCount, batch);
         asm.jump(exit);
         asm.bind(batch);
-        // groups = min(batchCount, groupCount - done)
-        asm.sub(groups, groupCount, done);
-        asm.loadImm(t0, batchCount);
+        // steps = ceil(min(BATCH, count - done) / step)
+        asm.sub(steps, sampleCount, done);
+        asm.loadImm(t0, BATCH);
         final Label fewer = asm.label();
-        asm.branch(Ops.BR_LT, groups, t0, fewer);
-        asm.mov(groups, t0);
+        asm.branch(Ops.BR_LT, steps, t0, fewer);
+        asm.mov(steps, t0);
         asm.bind(fewer);
+        addImm(steps, steps, step - 1);
+        asm.shrImm(steps, steps, Integer.numberOfTrailingZeros(step));
 
         asm.loadImm(requested, 1L << (nodes.length - 1));
         for (int id = nodes.length - 1; id >= 0; id--) {
@@ -629,13 +752,14 @@ final class AsmSplineKernel {
             asm.bind(skip);
         }
 
-        addImm(done, done, batchCount);
+        addImm(done, done, BATCH);
         // The node code is long: a short branch over a jump of any distance.
-        asm.branch(Ops.BR_GE, done, groupCount, exit);
+        asm.branch(Ops.BR_GE, done, sampleCount, exit);
         asm.jump(batch);
         asm.bind(exit);
 
         if (frame > 0) {
+            for (int i = 0; i < savedVectors.size(); i++) loadVector(savedVectors.get(i), sp, vectorsAt + (long) i * vectorBytes);
             for (int i = 0; i < savedGprs.size(); i++) asm.load(savedGprs.get(i), Mem.of(sp, 8L * i));
             addImm(sp, sp, frame);
         }
@@ -662,7 +786,7 @@ final class AsmSplineKernel {
             addImm(t1, coordinates, 8L * node.coordinate());
             asm.load(in, Mem.of(t1));
         }
-        asm.shlImm(t0, done, 5);
+        asm.shlImm(t0, done, 2);
         asm.add(in, in, t0);
     }
 
@@ -671,23 +795,18 @@ final class AsmSplineKernel {
     }
 
     private void resultPointer(Node node, Register dst) {
-        addImm(dst, scratch, (long) node.resultSlot() * RESULT_STRIDE * Float.BYTES);
+        addImm(dst, scratch, (long) node.resultSlot() * BATCH * Float.BYTES);
     }
 
-    /** The loop over the batch's groups: {@code body} once per part of each group. */
-    private void groupLoop(PartBody body, Register... pointers) {
-        asm.mov(count, groups);
+    /** The loop over the batch's steps, {@code body} once per step, the pointers advanced by a step. */
+    private void stepLoop(Runnable body, Register... pointers) {
+        asm.mov(count, steps);
         final Label loop = asm.label();
         asm.bind(loop);
-        for (int part = 0; part < parts; part++) body.emit((long) part * lanes * Float.BYTES, part);
-        for (Register p : pointers) addImm(p, p, GROUP_BYTES);
+        body.run();
+        for (Register p : pointers) addImm(p, p, (long) step * Float.BYTES);
         asm.subImm(count, count, 1);
         asm.brNonZero(count, loop);
-    }
-
-    @FunctionalInterface
-    private interface PartBody {
-        void emit(long offset, int part);
     }
 
     // ---- preparation ----
@@ -710,47 +829,46 @@ final class AsmSplineKernel {
             broadcastWord(acc[w], C_ZERO);
         }
 
-        groupLoop((offset, part) -> {
-            final Register input = takeVector();
-            loadVector(input, in, offset);
-            final Register left = findLeft(node, locations, input);
-            final Register below = takeVector(), first = constant(nodeOffsets[node.id()] + K_FIRST);
+        stepLoop(() -> {
+            final V input = take();
+            load(input, in, 0);
+            final V left = findLeft(node, locations, input);
+            final V below = take(), first = constant(nodeOffsets[node.id()] + K_FIRST);
             fless(below, input, first);
             release(first);
             // The bucket: -1 below the first knot, else the knot to the left.
-            final Register bucket = takeVector(), minusOne = constant(C_MINUS_ONE);
+            final V bucket = take(), minusOne = constant(C_MINUS_ONE);
             select(bucket, below, minusOne, left);
             release(minusOne);
-            storeVector(aux, offset, bucket);
+            store(aux, 0, bucket);
             release(bucket);
 
-            final Register next = interval(node, left, below);
-            final Register valid = takeVector();
+            final V next = interval(node, left, below);
+            final V valid = take();
             fequal(valid, input, input);
             release(input, below);
             // A bit for the knot of each endpoint a lane reads, in the word that holds it.
-            final Register one = constant(C_ONE);
-            final Register bit = takeVector(), bits = takeVector();
+            final V one = constant(C_ONE);
+            final V bit = take(), bits = take();
             if (words == 1) {
                 ishl(bits, one, left);
                 ishl(bit, one, next);
                 ior(bits, bits, bit);
                 iand(bits, bits, valid);
-                ior(acc[0], acc[0], bits);
+                for (int u = 0; u < unroll; u++) emit(Ops.or(I32_V), acc[0], acc[0], bits.at(u));
             } else {
-                final Register thirtyOne = constant(C_31), low = takeVector(), word = takeVector(), w32 = takeVector();
-                for (Register knot : new Register[] {left, next}) {
+                final V thirtyOne = constant(C_31), low = take(), word = take(), w32 = constant(C_ZERO);
+                for (V knot : new V[] {left, next}) {
                     iand(low, knot, thirtyOne);
                     ishl(bit, one, low);
                     iand(bit, bit, valid);
                     ishr(word, knot, 5);
+                    broadcastWord(w32.at(0), C_ZERO);
                     for (int w = 0; w < words; w++) {
-                        // w32 = w in every lane, built from ones: w = sum of one.
-                        broadcastWord(w32, C_ZERO);
-                        for (int k = 0; k < w; k++) iadd(w32, w32, one);
+                        if (w > 0) emit(Ops.add(I32_V), w32.at(0), w32.at(0), one.at(0));
                         iequal(bits, word, w32);
                         iand(bits, bits, bit);
-                        ior(acc[w], acc[w], bits);
+                        for (int u = 0; u < unroll; u++) emit(Ops.or(I32_V), acc[w], acc[w], bits.at(u));
                     }
                 }
                 release(thirtyOne, low, word, w32);
@@ -783,14 +901,16 @@ final class AsmSplineKernel {
     }
 
     /** The knot to the left of each lane's input, as find_left() bisects for it. */
-    private Register findLeft(Node node, Table locations, Register input) {
+    private V findLeft(Node node, Table locations, V input) {
         final int n = node.locations().length;
-        final int steps = 32 - Integer.numberOfLeadingZeros(n - 1);
-        final Register left = takeVector(), right = takeVector();
-        broadcastWord(left, C_ZERO);
-        broadcastWord(right, nodeOffsets[node.id()] + K_LAST);
-        final Register one = constant(C_ONE), middle = takeVector(), pivot = takeVector(), goLeft = takeVector();
-        for (int step = 0; step < steps; step++) {
+        final int bisections = 32 - Integer.numberOfLeadingZeros(n - 1);
+        final V left = take(), right = take();
+        for (int u = 0; u < unroll; u++) {
+            broadcastWord(left.at(u), C_ZERO);
+            broadcastWord(right.at(u), nodeOffsets[node.id()] + K_LAST);
+        }
+        final V one = constant(C_ONE), middle = take(), pivot = take(), goLeft = take();
+        for (int b = 0; b < bisections; b++) {
             iadd(middle, left, right);
             iadd(middle, middle, one);
             ishr(middle, middle, 1);
@@ -808,12 +928,12 @@ final class AsmSplineKernel {
      * Turns {@code below} into the lanes that extrapolate, and returns the knot to the right
      * (the left one where a lane extrapolates), as interval() does.
      */
-    private Register interval(Node node, Register left, Register below) {
-        final Register last = constant(nodeOffsets[node.id()] + K_LAST), atLast = takeVector();
+    private V interval(Node node, V left, V below) {
+        final V last = constant(nodeOffsets[node.id()] + K_LAST), atLast = take();
         iequal(atLast, left, last);
         ior(below, below, atLast);
         release(last, atLast);
-        final Register next = takeVector(), one = constant(C_ONE);
+        final V next = take(), one = constant(C_ONE);
         iandNot(next, one, below);
         iadd(next, left, next);
         release(one);
@@ -827,7 +947,7 @@ final class AsmSplineKernel {
         coordinatePointer(node);
         final boolean root = node.id() == nodes.length - 1;
         if (root) {
-            asm.shlImm(out, done, 5);
+            asm.shlImm(out, done, 2);
             asm.add(out, out, output);
         } else {
             resultPointer(node, out);
@@ -840,74 +960,74 @@ final class AsmSplineKernel {
         final Table locations = new Table(locationsWord(node), n, !node.hasChildren());
         final Table derivatives = new Table(derivativesWord(node), n, false);
         final Table endpoints = new Table(endpointsWord(node), n, false);
-        final Register position = node.hasChildren() ? constantIota() : null;
+        // The position in the batch of each lane of the step's first vector.
+        Register position = null;
+        if (node.hasChildren()) {
+            position = takeVector();
+            loadVector(position, tables, (long) C_IOTA * Float.BYTES);
+        }
+        final Register stepPosition = position;
 
-        groupLoop((offset, part) -> {
-            final Register input = takeVector();
-            loadVector(input, in, offset);
-            final Register left, below;
+        stepLoop(() -> {
+            final V input = take();
+            load(input, in, 0);
+            // Which lanes are samples rather than padding, for reading children's results.
+            final V valid = node.hasChildren() ? take() : null;
+            if (valid != null) fequal(valid, input, input);
+            final V left, below;
             if (node.hasChildren()) {
-                left = takeVector();
-                below = takeVector();
-                loadVector(left, aux, offset);
-                final Register minusOne = constant(C_MINUS_ONE);
+                left = take();
+                below = take();
+                load(left, aux, 0);
+                final V minusOne = constant(C_MINUS_ONE);
                 iequal(below, left, minusOne);
                 release(minusOne);
                 iandNot(left, left, below);
             } else {
                 left = findLeft(node, locations, input);
-                below = takeVector();
-                final Register first = constant(nodeOffsets[node.id()] + K_FIRST);
+                below = take();
+                final V first = constant(nodeOffsets[node.id()] + K_FIRST);
                 fless(below, input, first);
                 release(first);
             }
-            final Register extrapolate = below;
-            final Register next = interval(node, left, extrapolate);
+            final V extrapolate = below;
+            final V next = interval(node, left, extrapolate);
 
-            // Locations: the distance and the width.
-            final Register xl = takeVector(), xr = takeVector();
+            // Locations: the width, then the distance, after which the input is done with.
+            final V xl = take(), xr = take();
             lookup(xl, locations, left);
             lookup(xr, locations, next);
-            final Register width = xr;
+            final V width = xr;
             fsub(width, xr, xl);
-            final Register distance = xl;
+            final V distance = xl;
             fsub(distance, input, xl);
+            release(input);
 
-            final Register yl = takeVector(), yr = takeVector();
+            final V yl = take(), yr = take();
             lookup(yl, endpoints, left);
             lookup(yr, endpoints, next);
-            if (node.hasChildren()) {
-                final Register valid = takeVector();
-                fequal(valid, input, input);
-                final Register lanePosition = takeVector();
-                if (part == 0) {
-                    emit(Ops.mov(F32_V), lanePosition, position);
-                } else {
-                    final Register half = constant(C_HALF);
-                    iadd(lanePosition, position, half);
-                    release(half);
-                }
-                resolve(yl, valid, lanePosition);
-                resolve(yr, valid, lanePosition);
-                release(valid, lanePosition);
+            if (valid != null) {
+                resolve(yl, valid, stepPosition);
+                resolve(yr, valid, stepPosition);
+                release(valid);
             }
-            release(input);
-            final Register dl = takeVector(), dr = takeVector();
+            final V dl = take(), dr = take();
             lookup(dl, derivatives, left);
             lookup(dr, derivatives, next);
             release(left, next);
 
-            final Register inside = interpolate(distance, width, dl, dr, yl, yr);
+            final V inside = interpolate(distance, width, dl, dr, yl, yr);
             release(width, dr);
-            final Register outside = extrapolate(distance, dl, yl);
+            final V outside = extrapolate(distance, dl, yl);
             release(distance, dl, yl, yr);
             select(inside, extrapolate, outside, inside);
-            storeVector(out, offset, inside);
+            store(out, 0, inside);
             release(inside, outside, extrapolate);
-            if (part == parts - 1 && position != null) {
-                final Register eight = constant(C_LANES);
-                iadd(position, position, eight);
-                release(eight);
+            if (stepPosition != null) {
+                final Register stepSize = takeVector();
+                broadcastWord(stepSize, C_STEP);
+                emit(Ops.add(I32_V), stepPosition, stepPosition, stepSize);
+                release(stepSize);
             }
         }, node.hasChildren() ? new Register[] {in, out, aux} : new Register[] {in, out});
 
@@ -917,23 +1037,29 @@ final class AsmSplineKernel {
         endpoints.close();
     }
 
-    private Register constantIota() {
-        final Register r = takeVector();
-        loadVector(r, tables, (long) C_IOTA * Float.BYTES);
-        return r;
-    }
-
-    /** Endpoints that are a child's result read from its slot, as resolve_endpoints() does. */
-    private void resolve(Register y, Register valid, Register position) {
-        final Register children = takeVector(), index = takeVector(), bits = takeVector();
+    /**
+     * Endpoints that are a child's result read from its slot, as resolve_endpoints() does.
+     * {@code position} is the batch position of the step's first lane; vector {@code u} is
+     * {@code u * lanes} further on.
+     */
+    private void resolve(V y, V valid, Register position) {
+        final V children = take(), index = take(), bits = take();
         fequal(children, y, y);
         iandNot(children, valid, children);
         // slot * 64 = (bits >> 16 & 63) << 6 = bits >> 10 & (63 << 6)
         ishr(index, y, 10);
-        final Register slotBits = constant(C_SLOT_BITS);
+        final V slotBits = constant(C_SLOT_BITS);
         iand(index, index, slotBits);
         release(slotBits);
-        iadd(index, index, position);
+        for (int u = 0; u < unroll; u++) emit(Ops.add(I32_V), index.at(u), index.at(u), position);
+        if (unroll > 1) {
+            final Register offset = takeVector();
+            for (int u = 1; u < unroll; u++) {
+                broadcastWord(offset, C_LANE_OFFSET + u);
+                emit(Ops.add(I32_V), index.at(u), index.at(u), offset);
+            }
+            release(offset);
+        }
         // Lanes that are not children read slot 0, which is always there.
         iand(index, index, children);
         gatherFrom(bits, scratch, 0, index);
@@ -942,36 +1068,37 @@ final class AsmSplineKernel {
     }
 
     /** interpolate() in batched_spline_kernel.h, operation for operation. */
-    private Register interpolate(Register distance, Register width, Register dl, Register dr, Register yl, Register yr) {
-        final Register t = takeVector(), delta = takeVector(), a = takeVector(), b = takeVector();
+    private V interpolate(V distance, V width, V dl, V dr, V yl, V yr) {
+        final V t = take(), delta = take(), a = take(), b = take();
         fdiv(t, distance, width);
         fsub(delta, yr, yl);
         fmul(a, dl, width);
         fsub(a, a, delta);
-        final Register sign = constant(C_SIGN);
+        final V sign = constant(C_SIGN);
         ixor(b, dr, sign);
         release(sign);
         fmul(b, b, width);
         fadd(b, b, delta);
-        final Register linear = takeVector();
+        final V linear = take();
         fmul(linear, t, delta);
         fadd(linear, yl, linear);
         release(delta);
-        final Register one = constant(C_ONE_F);
-        fsub(one, one, t);
-        fmul(one, t, one);          // t * (1 - t)
+        final V oneF = constant(C_ONE_F), product = take();
+        fsub(product, oneF, t);
+        release(oneF);
+        fmul(product, t, product);  // t * (1 - t)
         fsub(b, b, a);
         fmul(b, t, b);
         fadd(b, a, b);              // a + t * (b - a)
-        fmul(one, one, b);
-        fadd(linear, linear, one);
-        release(t, a, b, one);
+        fmul(product, product, b);
+        fadd(linear, linear, product);
+        release(t, a, b, product);
         return linear;
     }
 
     /** extrapolate() in batched_spline_kernel.h. */
-    private Register extrapolate(Register distance, Register derivative, Register endpoint) {
-        final Register zero = constant(C_ZERO), flat = takeVector(), result = takeVector();
+    private V extrapolate(V distance, V derivative, V endpoint) {
+        final V zero = constant(C_ZERO), flat = take(), result = take();
         fequal(flat, derivative, zero);
         fmul(result, derivative, distance);
         fadd(result, endpoint, result);
@@ -981,32 +1108,29 @@ final class AsmSplineKernel {
     }
 
     private void evaluateOneKnot(Node node) {
-        final float location = node.locations()[0];
         final float derivative = node.derivatives()[0];
         final float endpoint = node.endpointValues()[0];
         if (node.hasChildren()) {
-            final int slot = (Float.floatToRawIntBits(endpoint) >>> 16) & (RESULT_STRIDE - 1);
-            addImm(aux, scratch, (long) slot * RESULT_STRIDE * Float.BYTES);
+            final int slot = (Float.floatToRawIntBits(endpoint) >>> 16) & (BATCH - 1);
+            addImm(aux, scratch, (long) slot * BATCH * Float.BYTES);
         }
-        groupLoop((offset, part) -> {
-            final Register result = takeVector();
+        stepLoop(() -> {
+            final V result = take();
             if (node.hasChildren()) {
-                loadVector(result, aux, offset);
+                load(result, aux, 0);
             } else {
-                broadcastWord(result, endpointsWord(node));
+                for (int u = 0; u < unroll; u++) broadcastWord(result.at(u), endpointsWord(node));
             }
             if (derivative != 0.0f) {
-                final Register distance = takeVector(), x = constant(locationsWord(node)),
-                        d = constant(derivativesWord(node));
-                loadVector(distance, in, offset);
+                final V distance = take(), x = constant(locationsWord(node)), d = constant(derivativesWord(node));
+                load(distance, in, 0);
                 fsub(distance, distance, x);
                 fmul(distance, d, distance);
                 fadd(result, result, distance);
                 release(distance, x, d);
             }
-            storeVector(out, offset, result);
+            store(out, 0, result);
             release(result);
         }, node.hasChildren() ? new Register[] {in, out, aux} : new Register[] {in, out});
     }
-
 }
