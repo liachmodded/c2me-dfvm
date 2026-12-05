@@ -61,7 +61,7 @@ final class AsmSplineKernel {
 
     // Shared constants at the start of the tables, one 32-bit word each.
     private static final int C_ONE = 0, C_MINUS_ONE = 1, C_ONE_F = 2, C_SIGN = 3, C_ZERO = 4,
-            C_SLOT_BITS = 5, C_31 = 6, C_STEP = 7, C_LANES = 8, C_ONES = 9;
+            C_SLOT_BITS = 5, C_31 = 6, C_STEP = 7, C_LANES = 8, C_ONES = 9, C_TWO = 10;
     /** {@code u * lanes} for each vector {@code u} of a step. */
     private static final int C_LANE_OFFSET = 12;
     private static final int C_IOTA = 16;
@@ -335,6 +335,7 @@ final class AsmSplineKernel {
         t.setAtIndex(ValueLayout.JAVA_INT, C_STEP, step);
         t.setAtIndex(ValueLayout.JAVA_INT, C_LANES, lanes);
         t.setAtIndex(ValueLayout.JAVA_INT, C_ONES, -1);
+        t.setAtIndex(ValueLayout.JAVA_INT, C_TWO, 2);
         for (int u = 0; u < 4; u++) t.setAtIndex(ValueLayout.JAVA_INT, C_LANE_OFFSET + u, u * lanes);
         for (int i = 0; i < 16; i++) t.setAtIndex(ValueLayout.JAVA_INT, C_IOTA + i, i);
         for (Node node : nodes) {
@@ -685,8 +686,8 @@ final class AsmSplineKernel {
         if (!asm.can(Ops.gather(F32_V), probe, mask, Mem.of(t1, index.at(0), 4))) {
             // Byte offsets, where the gather does not scale its index (RISC-V).
             offsets = take();
-            final V two = constant(C_ONE);
-            iadd(two, two, two);
+            // A constant is one register for every vector in flight: never update it in place.
+            final V two = constant(C_TWO);
             ishl(offsets, index, two);
             release(two);
             scale = 1;
