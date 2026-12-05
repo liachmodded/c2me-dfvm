@@ -8,6 +8,10 @@ dependencies {
 }
 
 repositories {
+	// portable-asm, installed with `mvn install` from its repository.
+	mavenLocal {
+		content { includeGroup 'portableasm' }
+	}
 	// Add repositories to retrieve artifacts from in here.
 	// You should only use this when depending on other mods because
 	// Loom adds the essential maven repositories to download Minecraft and libraries from automatically.
@@ -29,6 +33,20 @@ dependencies {
 
 	// Source: https://mvnrepository.com/artifact/tools.profiler/async-profiler
 	implementation "tools.profiler:async-profiler:4.6"
+
+	// The spline kernel is generated at run time; nothing native is shipped.
+	implementation "portableasm:portable-asm:0.1-SNAPSHOT"
+	include "portableasm:portable-asm:0.1-SNAPSHOT"
+
+	testImplementation platform("org.junit:junit-bom:5.13.4")
+	testImplementation "org.junit.jupiter:junit-jupiter"
+	testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+}
+
+test {
+	useJUnitPlatform()
+	jvmArgs '--enable-native-access=ALL-UNNAMED'
+	testLogging { exceptionFormat = 'full'; events 'failed' }
 }
 
 def cSources = objects.sourceDirectorySet('c', 'C sources')
@@ -38,7 +56,10 @@ sourceSets.main.extensions.add('c', cSources)
 
 def nativeResources = layout.buildDirectory.dir('generated/native-resources')
 def splineLibrary = nativeResources.map { it.file('native/linux-x86_64/libc2me_batched_spline.so') }
+// The AVX2 C kernel, kept for comparison on x86-64: built only with -PnativeSpline=true.
+def buildNative = project.findProperty('nativeSpline') == 'true'
 def compileNative = tasks.register('compileNative', Exec) {
+	onlyIf { buildNative }
 	def flags = ['--target=x86_64-linux-gnu', '-std=c17', '-O3', '-march=x86-64-v3', '-ffp-contract=off', '-fPIC',
 			'-fvisibility=hidden', '-shared', '-Wl,-z,defs', '-Wall', '-Wextra']
 	inputs.files(cSources).withPathSensitivity(PathSensitivity.RELATIVE)
@@ -74,10 +95,12 @@ loom {
 }
 
 processResources {
-	dependsOn(compileNative)
-	from(nativeResources)
-	from(cSources.matching { include 'batched_spline_kernel.h', 'batched_spline_graph.h' }) {
-		into 'native/linux-x86_64'
+	if (buildNative) {
+		dependsOn(compileNative)
+		from(nativeResources)
+		from(cSources.matching { include 'batched_spline_kernel.h', 'batched_spline_graph.h' }) {
+			into 'native/linux-x86_64'
+		}
 	}
 	def resourceProperties = [
 		version: project.version,
