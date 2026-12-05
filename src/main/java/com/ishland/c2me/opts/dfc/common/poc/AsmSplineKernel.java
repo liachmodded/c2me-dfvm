@@ -44,7 +44,8 @@ import static portableasm.DataType.I64_S;
  * child, and a table of more than two vectors is read by a gather for every lookup.
  *
  * <p>The generated function is
- * {@code void fill(float *coordinates, long groupCount, float *output, const void *tables, void *scratch)}.
+ * {@code void fill(const float **coordinates, long groupCount, float *output, const void *tables, void *scratch)},
+ * with one pointer per coordinate: each its own segment, read where it is.
  * The tables are made by {@link #tables}; the scratch area must hold {@link #scratchBytes} bytes.
  */
 final class AsmSplineKernel {
@@ -598,7 +599,6 @@ final class AsmSplineKernel {
             broadcastWord(zeros, C_ZERO);
         }
 
-        asm.shlImm(stride, groupCount, 5);
         asm.loadImm(done, 0);
         final Label batch = asm.label(), exit = asm.label();
         asm.brNonZero(groupCount, batch);
@@ -653,11 +653,15 @@ final class AsmSplineKernel {
         asm.bind(run);
     }
 
-    /** Sets {@code in} to the node's coordinates for this batch. */
+    /** Sets {@code in} to the node's coordinates for this batch: its pointer, then the batch's offset. */
     private void coordinatePointer(Node node) {
-        asm.loadImm(in, node.coordinate());
-        emit(Ops.mul(I64_S), in, in, stride);
-        asm.add(in, in, coordinates);
+        final Mem pointer = Mem.of(coordinates, 8L * node.coordinate());
+        if (asm.can(Ops.load(I64_S), in, pointer)) {
+            asm.load(in, pointer);
+        } else {
+            addImm(t1, coordinates, 8L * node.coordinate());
+            asm.load(in, Mem.of(t1));
+        }
         asm.shlImm(t0, done, 5);
         asm.add(in, in, t0);
     }

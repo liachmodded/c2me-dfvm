@@ -124,9 +124,12 @@ class AsmSplineKernelTest {
 
         final AsmSplineKernel.Kernel kernel = AsmSplineKernel.generate(platform, nodes, nodeCount, batchCount, true);
         try (Arena arena = Arena.ofConfined()) {
-            final MemorySegment in = arena.allocate((long) padded * coordinateCount * Float.BYTES, 64);
+            // One cache-line aligned segment per coordinate, as the benchmark makes them.
+            final MemorySegment in = arena.allocate(ValueLayout.ADDRESS, coordinateCount);
             for (int c = 0; c < coordinateCount; c++) {
-                MemorySegment.copy(coordinates[c], 0, in, ValueLayout.JAVA_FLOAT, (long) c * padded * Float.BYTES, padded);
+                final MemorySegment segment = arena.allocate(BatchedSpline.coordinateBytes(count), 64);
+                MemorySegment.copy(coordinates[c], 0, segment, ValueLayout.JAVA_FLOAT, 0, padded);
+                in.setAtIndex(ValueLayout.ADDRESS, c, segment);
             }
             final MemorySegment out = arena.allocate((long) padded * Float.BYTES, 64);
             final MemorySegment scratch = arena.allocate(kernel.scratchBytes(), 64);

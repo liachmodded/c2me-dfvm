@@ -298,15 +298,15 @@ public final class BatchedSplineBenchmark {
                     .mapLocation(wrapper -> coordinates.computeIfAbsent(wrapper.function(), function ->
                             new Coordinate(function.getRange(), densityInputs.sample(function, region))));
             evaluator = Spline.toFunction(spline);
-            final ArrayList<float[]> compiledInputs = new ArrayList<>();
-            final Consumer<Coordinate> collectInput = coordinate -> compiledInputs.add(coordinate.values);
+            final ArrayList<MemorySegment> compiledInputs = new ArrayList<>();
+            final Consumer<Coordinate> collectInput = coordinate -> compiledInputs.add(coordinate.samples.segment());
             final BatchedSpline batched = switch (variant) {
                 case GENERIC -> new BatchedSpline(spline, collectInput);
                 case STATIC_DATA -> BatchedSpline.withStaticData(spline, collectInput);
                 case SPECIALIZED -> BatchedSpline.specialized(spline, collectInput);
                 case GENERATED -> BatchedSpline.generated(spline, collectInput);
             };
-            batchedFill = batched.prepareNativeFill(output.count(), compiledInputs.toArray(float[][]::new));
+            batchedFill = batched.prepareNativeFill(output.count(), compiledInputs.toArray(MemorySegment[]::new));
 
         }
 
@@ -334,12 +334,14 @@ public final class BatchedSplineBenchmark {
     }
 
     private static final class Coordinate implements ToFloatFunction<BatchInput> {
+        private final SplineDensityInputs.Samples samples;
         private final float[] values;
         private final Interval range;
 
-        private Coordinate(Interval range, float[] values) {
+        private Coordinate(Interval range, SplineDensityInputs.Samples samples) {
             this.range = range;
-            this.values = values;
+            this.samples = samples;
+            this.values = samples.values();
         }
 
         @Override
