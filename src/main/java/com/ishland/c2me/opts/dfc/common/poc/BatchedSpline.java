@@ -52,6 +52,7 @@ public final class BatchedSpline {
 
     private final Program program;
     private final int coordinateCount;
+    private final Node[] executionOrder;
 
     /** Reports each coordinate in the order used by the prefilled input arrays. */
     public <I extends ToFloatFunction<?>> BatchedSpline(Spline<I> spline, Consumer<? super I> coordinateConsumer) {
@@ -115,6 +116,23 @@ public final class BatchedSpline {
             case GENERATED -> new GeneratedProgram(AsmSplineKernel.generate(executionOrder, slotCount));
         };
         this.coordinateCount = builder.coordinateIndices.size();
+        this.executionOrder = executionOrder;
+    }
+
+    /**
+     * For a generated kernel, the vector instructions one fill of these coordinates executes,
+     * {@code {arithmetic, memory}}; null for the C kernels. The arrays are in construction
+     * order, as for {@link #prepareNativeFill}.
+     */
+    public long[] generatedWork(float[][] coordinates, int count) {
+        if (!(program instanceof GeneratedProgram(AsmSplineKernel.Kernel kernel))) return null;
+        return AsmSplineKernel.executedWork(kernel, executionOrder, coordinates, count);
+    }
+
+    /** For a generated kernel, its shape ({@code width x unroll}); null otherwise. */
+    public String generatedShape() {
+        return program instanceof GeneratedProgram(AsmSplineKernel.Kernel kernel)
+                ? kernel.shape().width() + "x" + kernel.shape().unroll() : null;
     }
 
     private static float encodeEndpoint(int id, int slot) {

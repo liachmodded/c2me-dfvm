@@ -25,6 +25,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.SplittableRandom;
 import java.util.concurrent.ConcurrentHashMap;
@@ -84,8 +85,10 @@ public final class BatchedSplineBenchmark {
         LOGGER.info("Spline root={}, world seed={}, origin seed={}", root, world.getSeed(), originSeed);
         final Variant variant = Variant.configured();
         Path dir = Path.of(".", "report", root);
+        final Workload[] workloadHolder = new Workload[1];
         final List<BenchmarkRunner.Result> results = BenchmarkRunner.run(config.withDir(dir), () -> {
             final Workload workload = new Workload(world, suite, root, originSeed);
+            workloadHolder[0] = workload;
             workload.setup(variant);
             LOGGER.info("Prefilled region: {}", workload.region);
             return List.of(
@@ -94,7 +97,43 @@ public final class BatchedSplineBenchmark {
         }, LOGGER);
         LOGGER.info("{}: vanilla/{} time ratio {}", root, variant.benchmarkName,
                 results.getFirst().nanosPerOperation() / results.get(1).nanosPerOperation());
+        reportPeak(root, results.get(1), workloadHolder[0]);
         return results;
+    }
+
+    /**
+     * The generated kernel's speed as a fraction of the machine's vector peak: its executed
+     * vector arithmetic instructions per second against the clock measured while it ran times
+     * the vector instructions a core issues per cycle ({@code -Dc2me.dfc.benchmark.vectorPipes}).
+     */
+    private static void reportPeak(String root, BenchmarkRunner.Result result, Workload workload) {
+        final long[] work = workload.batched.generatedWork(workload.inputValues, workload.output.count());
+        if (work == null) {
+            LOGGER.info("{}: {} at a measured clock of {} GHz", root, result.name(),
+                    String.format(Locale.ROOT, "%.3f", result.meanKhz() / 1e6));
+            return;
+        }
+        final double seconds = result.nanosPerOperation() * 1e-9;
+        final double ghz = result.meanKhz() / 1e6;
+        final int pipes = Integer.getInteger(BenchmarkRunner.PROPERTY_PREFIX + "vectorPipes", defaultVectorPipes());
+        final double achieved = work[0] / seconds / 1e9;
+        final double peak = ghz * pipes;
+        LOGGER.info("{}", String.format(Locale.ROOT,
+                "%s: shape %s, %d samples; %d vector arithmetic + %d vector memory instructions per fill (%.1f + %.1f per sample); "
+                        + "%.2f G arithmetic/s at a measured %.3f GHz x %d pipes = %.2f G/s peak: %.1f%% of peak",
+                root, workload.batched.generatedShape(), workload.output.count(), work[0], work[1],
+                (double) work[0] / workload.output.count(), (double) work[1] / workload.output.count(),
+                achieved, ghz, pipes, peak, 100 * achieved / peak));
+    }
+
+    /** Vector instructions a core issues per cycle, measured or documented (see RESULTS.md). */
+    private static int defaultVectorPipes() {
+        return switch (System.getProperty("os.arch")) {
+            case "amd64", "x86_64" -> 4;   // Zen 5: four vector pipes
+            case "aarch64" -> 2;           // Arm C1-Pro: two 128-bit pipes (fmla measured at 1.9/cycle)
+            case "riscv64" -> 1;           // SpacemiT X100: one 256-bit vector pipe (measured)
+            default -> 1;
+        };
     }
 
     private static void startContinuous(ServerWorld world, Suite suite, String root, long originSeed) {
@@ -269,6 +308,8 @@ public final class BatchedSplineBenchmark {
         private SampleBuffer output;
         private ToFloatFunction<BatchInput> evaluator;
         private BatchedSpline.NativeFill batchedFill;
+        private BatchedSpline batched;
+        private float[][] inputValues;
         private final BatchInput input = new BatchInput();
 
         private Workload(ServerWorld world, Suite suite, String root, long originSeed) {
@@ -299,7 +340,11 @@ public final class BatchedSplineBenchmark {
                             new Coordinate(function.getRange(), densityInputs.sample(function, region))));
             evaluator = Spline.toFunction(spline);
             final ArrayList<MemorySegment> compiledInputs = new ArrayList<>();
-            final Consumer<Coordinate> collectInput = coordinate -> compiledInputs.add(coordinate.samples.segment());
+            final ArrayList<float[]> compiledValues = new ArrayList<>();
+            final Consumer<Coordinate> collectInput = coordinate -> {
+                compiledInputs.add(coordinate.samples.segment());
+                compiledValues.add(coordinate.values);
+            };
             final BatchedSpline batched = switch (variant) {
                 case GENERIC -> new BatchedSpline(spline, collectInput);
                 case STATIC_DATA -> BatchedSpline.withStaticData(spline, collectInput);
@@ -307,6 +352,8 @@ public final class BatchedSplineBenchmark {
                 case GENERATED -> BatchedSpline.generated(spline, collectInput);
             };
             batchedFill = batched.prepareNativeFill(output.count(), compiledInputs.toArray(MemorySegment[]::new));
+            this.batched = batched;
+            this.inputValues = compiledValues.toArray(float[][]::new);
 
         }
 

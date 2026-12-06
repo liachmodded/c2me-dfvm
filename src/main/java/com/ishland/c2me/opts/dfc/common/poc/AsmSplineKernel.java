@@ -69,6 +69,11 @@ final class AsmSplineKernel {
     // Per node, before its three tables: the last knot as an int, and the first location
     // (minus infinity for a node of 256 knots, as first_location() has it).
     private static final int K_LAST = 0, K_FIRST = 1;
+    // Two-knot nodes, computed here with the C kernel's float operations so results stay
+    // bit-exact: the knots, the width x1 - x0, d0 * width and -d1 * width, and where both
+    // endpoints are constants delta = y1 - y0, a = d0 * width - delta and b - a.
+    private static final int K_X0 = 2, K_X1 = 3, K_WIDTH = 4, K_DW0 = 5, K_NDW1 = 6, K_DELTA = 7, K_A = 8,
+            K_B_MINUS_A = 9, K_D0 = 10, K_D1 = 11, K_Y0 = 12, K_Y1 = 13;
     private static final int NODE_HEADER_WORDS = 16;
     /** Every table is padded to whole vectors of the widest width, 16 floats. */
     private static final int TABLE_ALIGN = 16;
@@ -138,7 +143,22 @@ final class AsmSplineKernel {
     }
 
     /** A generated kernel with its tables. */
-    record Kernel(Fill fill, MemorySegment tables, long scratchBytes, Shape shape, byte[] code, String listing) {}
+    /**
+     * A generated kernel with its tables. {@code work[node]} counts the node's vector
+     * instructions as emitted ({@link Work}): what one batch costs it, apart from its steps,
+     * and what each step costs, to prepare and to evaluate.
+     */
+    record Kernel(Fill fill, MemorySegment tables, long scratchBytes, Shape shape, byte[] code, String listing,
+                  int[][] work) {}
+
+    /** Indexes into {@link Kernel#work}: arithmetic (no memory operand) and memory vector instructions. */
+    static final class Work {
+        static final int PREPARE_ONCE_ALU = 0, PREPARE_ONCE_MEM = 1, PREPARE_STEP_ALU = 2, PREPARE_STEP_MEM = 3,
+                EVALUATE_ONCE_ALU = 4, EVALUATE_ONCE_MEM = 5, EVALUATE_STEP_ALU = 6, EVALUATE_STEP_MEM = 7;
+
+        private Work() {
+        }
+    }
 
     /** Values of a step: one register per vector in flight, or one shared by all (a constant, a table). */
     private static final class V {
@@ -179,6 +199,9 @@ final class AsmSplineKernel {
     private Register ones, zeros;    // resident on platforms whose masks are not vectors
     private List<Register> savedGprs = List.of();
     private List<Register> savedVectors = List.of();
+    // Vector instructions emitted so far, and in the last step loop's body.
+    private final int[][] work;
+    private int aluCount, memCount, stepAlu, stepMem;
 
     private AsmSplineKernel(Platform platform, Node[] nodes, int slotCount, Shape shape) {
         this.platform = platform;
@@ -218,10 +241,12 @@ final class AsmSplineKernel {
         for (Node node : nodes) {
             nodeOffsets[node.id()] = words;
             words += NODE_HEADER_WORDS + 3 * tableStride(node.locations().length);
-            bucketRows[node.id()] = node.hasChildren() && node.locations().length > 1 ? rows++ : -1;
+            // Two-knot nodes compare against their knots directly and keep no bucket.
+            bucketRows[node.id()] = node.hasChildren() && node.locations().length > 2 ? rows++ : -1;
         }
         this.tableWords = words;
         this.bucketRowCount = rows;
+        this.work = new int[nodes.length][8];
     }
 
     /**
@@ -289,7 +314,7 @@ final class AsmSplineKernel {
                     DESCRIPTOR);
             fill = NativeCode.bind(MethodHandles.lookup(), FillCall.class, handle);
         }
-        return new Kernel(fill, tables, generator.scratchBytes(), shape, code, generator.asm.listing());
+        return new Kernel(fill, tables, generator.scratchBytes(), shape, code, generator.asm.listing(), generator.work);
     }
 
     /** Too many vectors in flight for the registers. */
@@ -297,6 +322,71 @@ final class AsmSplineKernel {
         OutOfRegisters(String message) {
             super(message);
         }
+    }
+
+    /**
+     * The vector instructions a fill of {@code count} samples executes, {@code {arithmetic,
+     * memory}}: the kernel's requests replayed in Java on the same inputs (in construction
+     * order), so each node is counted for the batches it runs in.
+     */
+    static long[] executedWork(Kernel kernel, Node[] nodes, float[][] coordinates, int count) {
+        final int step = kernel.shape().step();
+        long alu = 0, mem = 0;
+        for (int done = 0; done < count; done += BATCH) {
+            final int samples = Math.min(BATCH, count - done);
+            final long steps = (samples + step - 1) / step;
+            long requested = 1L << (nodes.length - 1);
+            for (int id = nodes.length - 1; id >= 0; id--) {
+                final Node node = nodes[id];
+                if (!node.hasChildren() || (requested >>> id & 1) == 0) continue;
+                requested |= children(node, coordinates[node.coordinate()], done, samples);
+                final int n = node.locations().length;
+                if (n >= 2) {
+                    final int[] w = kernel.work()[id];
+                    alu += w[Work.PREPARE_ONCE_ALU] + steps * w[Work.PREPARE_STEP_ALU];
+                    mem += w[Work.PREPARE_ONCE_MEM] + steps * w[Work.PREPARE_STEP_MEM];
+                }
+            }
+            for (int id = 0; id < nodes.length; id++) {
+                if ((requested >>> id & 1) == 0) continue;
+                final int[] w = kernel.work()[id];
+                alu += w[Work.EVALUATE_ONCE_ALU] + steps * w[Work.EVALUATE_STEP_ALU];
+                mem += w[Work.EVALUATE_ONCE_MEM] + steps * w[Work.EVALUATE_STEP_MEM];
+            }
+        }
+        return new long[] {alu, mem};
+    }
+
+    /** The children a batch of a node's samples reads, as bits, as the kernel requests them. */
+    private static long children(Node node, float[] x, int from, int samples) {
+        final float[] locations = node.locations();
+        final float[] endpoints = node.endpointValues();
+        final int n = locations.length;
+        long bits = 0;
+        if (n == 1) return isChild(endpoints[0]) ? 1L << childOf(endpoints[0]) : 0;
+        for (int i = from; i < from + samples; i++) {
+            final float v = x[i];
+            if (Float.isNaN(v)) continue;
+            final int left, next;
+            if (n == 2) {
+                if (v < locations[1] && isChild(endpoints[0])) bits |= 1L << childOf(endpoints[0]);
+                if (v >= locations[0] && isChild(endpoints[1])) bits |= 1L << childOf(endpoints[1]);
+                continue;
+            }
+            int l = 0, r = n - 1;
+            for (int b = 32 - Integer.numberOfLeadingZeros(n - 1); b > 0; b--) {
+                final int middle = (l + r + 1) >>> 1;
+                if (v < locations[middle]) r = middle - 1;
+                else l = middle;
+            }
+            final float first = n - 1 == 255 ? Float.NEGATIVE_INFINITY : locations[0];
+            final boolean extrapolate = v < first || l == n - 1;
+            left = l;
+            next = extrapolate ? l : l + 1;
+            if (isChild(endpoints[left])) bits |= 1L << childOf(endpoints[left]);
+            if (isChild(endpoints[next])) bits |= 1L << childOf(endpoints[next]);
+        }
+        return bits;
     }
 
     // ---- layout ----
@@ -347,6 +437,30 @@ final class AsmSplineKernel {
             t.setAtIndex(ValueLayout.JAVA_INT, base + K_LAST, n - 1);
             t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_FIRST,
                     n - 1 == 255 ? Float.NEGATIVE_INFINITY : node.locations()[0]);
+            if (n == 2) {
+                final float x0 = node.locations()[0], x1 = node.locations()[1];
+                final float d0 = node.derivatives()[0], d1 = node.derivatives()[1];
+                final float y0 = node.endpointValues()[0], y1 = node.endpointValues()[1];
+                final float width = x1 - x0;
+                final float dw0 = d0 * width, ndw1 = -d1 * width;
+                t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_X0, x0);
+                t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_X1, x1);
+                t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_WIDTH, width);
+                t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_DW0, dw0);
+                t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_NDW1, ndw1);
+                t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_D0, d0);
+                t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_D1, d1);
+                t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_Y0, y0);
+                t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_Y1, y1);
+                if (!Float.isNaN(y0) && !Float.isNaN(y1)) {
+                    final float delta = y1 - y0;
+                    final float a = dw0 - delta;
+                    final float b = ndw1 + delta;
+                    t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_DELTA, delta);
+                    t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_A, a);
+                    t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_B_MINUS_A, b - a);
+                }
+            }
             final int tablesAt = base + NODE_HEADER_WORDS;
             for (int i = 0; i < n; i++) {
                 t.setAtIndex(ValueLayout.JAVA_FLOAT, tablesAt + i, node.locations()[i]);
@@ -482,6 +596,18 @@ final class AsmSplineKernel {
 
     private void emit(Op op, Operand... operands) {
         asm.emit(op, operands);
+        boolean vector = false, memory = false;
+        for (Operand operand : operands) {
+            if (operand instanceof Register r && r.regClass() == RegisterClass.VECTOR) vector = true;
+            if (operand instanceof Mem m) {
+                memory = true;
+                if (m.index() != null && m.index().regClass() == RegisterClass.VECTOR) vector = true;
+            }
+        }
+        if (vector) {
+            if (memory) memCount++;
+            else aluCount++;
+        }
     }
 
     /** One 32-bit word of the tables in every lane. */
@@ -588,6 +714,9 @@ final class AsmSplineKernel {
     private void fless(V d, V a, V b) { compare(Ops.cmpGt(F32_V), d, b, a); }
 
     private void fequal(V d, V a, V b) { compare(Ops.cmpEq(F32_V), d, a, b); }
+
+    /** {@code d = a >= b} on floats, false with a NaN. */
+    private void fgreaterEq(V d, V a, V b) { compare(Ops.cmpGe(F32_V), d, a, b); }
 
     private void iequal(V d, V a, V b) { compare(Ops.cmpEq(I32_V), d, a, b); }
 
@@ -744,14 +873,28 @@ final class AsmSplineKernel {
             if (!node.hasChildren()) continue;
             final Label skip = asm.label();
             testBit(id, skip);
+            final int alu = aluCount, mem = memCount;
+            stepAlu = stepMem = 0;
             prepare(node);
+            final int[] w = work[node.id()];
+            w[Work.PREPARE_STEP_ALU] = stepAlu;
+            w[Work.PREPARE_STEP_MEM] = stepMem;
+            w[Work.PREPARE_ONCE_ALU] = aluCount - alu - stepAlu;
+            w[Work.PREPARE_ONCE_MEM] = memCount - mem - stepMem;
             asm.bind(skip);
         }
         for (int id = 0; id < nodes.length; id++) {
             final Node node = nodes[id];
             final Label skip = asm.label();
             testBit(id, skip);
+            final int alu = aluCount, mem = memCount;
+            stepAlu = stepMem = 0;
             evaluate(node);
+            final int[] w = work[node.id()];
+            w[Work.EVALUATE_STEP_ALU] = stepAlu;
+            w[Work.EVALUATE_STEP_MEM] = stepMem;
+            w[Work.EVALUATE_ONCE_ALU] = aluCount - alu - stepAlu;
+            w[Work.EVALUATE_ONCE_MEM] = memCount - mem - stepMem;
             asm.bind(skip);
         }
 
@@ -806,7 +949,10 @@ final class AsmSplineKernel {
         asm.mov(count, steps);
         final Label loop = asm.label();
         asm.bind(loop);
+        final int alu = aluCount, mem = memCount;
         body.run();
+        stepAlu += aluCount - alu;
+        stepMem += memCount - mem;
         for (Register p : pointers) addImm(p, p, (long) step * Float.BYTES);
         asm.subImm(count, count, 1);
         asm.brNonZero(count, loop);
@@ -820,6 +966,10 @@ final class AsmSplineKernel {
             final int child = Float.floatToRawIntBits(node.endpointValues()[0]) & (Long.SIZE - 1);
             asm.loadImm(t0, 1L << child);
             asm.or(requested, requested, t0);
+            return;
+        }
+        if (n == 2) {
+            prepareTwoKnots(node);
             return;
         }
         coordinatePointer(node);
@@ -957,6 +1107,10 @@ final class AsmSplineKernel {
         }
         if (n == 1) {
             evaluateOneKnot(node);
+            return;
+        }
+        if (n == 2) {
+            evaluateTwoKnots(node);
             return;
         }
         if (node.hasChildren()) bucketPointer(node);
@@ -1108,6 +1262,169 @@ final class AsmSplineKernel {
         select(result, flat, endpoint, result);
         release(zero, flat);
         return result;
+    }
+
+    // ---- two knots: prepare_two_knots() and evaluate_two_knots() ----
+
+    private static boolean isChild(float endpoint) {
+        return Float.isNaN(endpoint);
+    }
+
+    private static int childOf(float endpoint) {
+        return Float.floatToRawIntBits(endpoint) & (Long.SIZE - 1);
+    }
+
+    private static int slotOf(float endpoint) {
+        return (Float.floatToRawIntBits(endpoint) >>> 16) & (BATCH - 1);
+    }
+
+    /**
+     * A child endpoint is needed where some sample reads it: the left one below the second knot,
+     * the right one from the first knot on. Ordered compares leave NaN padding out.
+     */
+    private void prepareTwoKnots(Node node) {
+        final float y0 = node.endpointValues()[0], y1 = node.endpointValues()[1];
+        final boolean left = isChild(y0), right = isChild(y1);
+        coordinatePointer(node);
+        final int base = nodeOffsets[node.id()];
+        final Register accLeft = left ? takeVector() : null, accRight = right ? takeVector() : null;
+        if (left) broadcastWord(accLeft, C_ZERO);
+        if (right) broadcastWord(accRight, C_ZERO);
+        final V x0 = right ? constant(base + K_X0) : null, x1 = left ? constant(base + K_X1) : null;
+        stepLoop(() -> {
+            final V x = take(), need = take();
+            load(x, in, 0);
+            if (left) {
+                fless(need, x, x1);
+                for (int u = 0; u < unroll; u++) emit(Ops.or(I32_V), accLeft, accLeft, need.at(u));
+            }
+            if (right) {
+                fgreaterEq(need, x, x0);
+                for (int u = 0; u < unroll; u++) emit(Ops.or(I32_V), accRight, accRight, need.at(u));
+            }
+            release(x, need);
+        }, in);
+        release(x0, x1);
+        if (left) requestIfAny(accLeft, childOf(y0));
+        if (right) requestIfAny(accRight, childOf(y1));
+    }
+
+    /** {@code requested |= 1 << child} if any lane of {@code acc} is nonzero. */
+    private void requestIfAny(Register acc, int child) {
+        storeVector(scratch, reduceOffset(), acc);
+        release(acc);
+        asm.loadImm(aux, 0);
+        addImm(t1, scratch, reduceOffset());
+        for (int lane = 0; lane < lanes; lane++) {
+            asm.load(t0.as(32), Mem.of(t1, 4L * lane));
+            asm.or(aux, aux, t0);
+        }
+        final Label none = asm.label();
+        asm.brZero(aux, none);
+        asm.loadImm(t0, 1L << child);
+        asm.or(requested, requested, t0);
+        asm.bind(none);
+    }
+
+    /**
+     * evaluate_two_knots(): the interval comes from two compares, children's results from plain
+     * loads of their slots, and everything known when the code is made is a constant: the
+     * width, d0 * width, -d1 * width, a zero derivative's extrapolation, and with two constant
+     * endpoints delta, a and b - a.
+     */
+    private void evaluateTwoKnots(Node node) {
+        final int base = nodeOffsets[node.id()];
+        final float y0 = node.endpointValues()[0], y1 = node.endpointValues()[1];
+        final float d0 = node.derivatives()[0], d1 = node.derivatives()[1];
+        final boolean child0 = isChild(y0), child1 = isChild(y1), constants = !child0 && !child1;
+        // One pointer for the children: the first child's slot, the other at a fixed distance.
+        final long slotBytes = (long) BATCH * Float.BYTES;
+        final int anchorSlot = child0 ? slotOf(y0) : child1 ? slotOf(y1) : -1;
+        if (anchorSlot >= 0) addImm(aux, scratch, anchorSlot * slotBytes);
+        final long disp0 = child0 ? (slotOf(y0) - anchorSlot) * slotBytes : 0;
+        final long disp1 = child1 ? (slotOf(y1) - anchorSlot) * slotBytes : 0;
+
+        stepLoop(() -> {
+            final V x = take();
+            load(x, in, 0);
+            // Read both endpoints before the output, which may be a child's slot.
+            final V v0 = child0 ? take() : constant(base + K_Y0);
+            final V v1 = child1 ? take() : constant(base + K_Y1);
+            if (child0) load(v0, aux, disp0);
+            if (child1) load(v1, aux, disp1);
+
+            final V distance = take(), x0 = constant(base + K_X0);
+            fsub(distance, x, x0);
+            final V width = constant(base + K_WIDTH), t = take();
+            fdiv(t, distance, width);
+            release(width);
+            final V inside = take(), correction = take(), ab = take();
+            if (constants) {
+                // linear = y0 + t * delta; correction = t (1 - t) (a + t (b - a))
+                final V delta = constant(base + K_DELTA);
+                fmul(inside, t, delta);
+                release(delta);
+                fadd(inside, v0, inside);
+                final V bMinusA = constant(base + K_B_MINUS_A);
+                fmul(ab, t, bMinusA);
+                release(bMinusA);
+                final V a = constant(base + K_A);
+                fadd(ab, a, ab);
+                release(a);
+            } else {
+                final V delta = take(), a = take(), b = take();
+                fsub(delta, v1, v0);
+                final V dw0 = constant(base + K_DW0);
+                fsub(a, dw0, delta);
+                release(dw0);
+                final V ndw1 = constant(base + K_NDW1);
+                fadd(b, ndw1, delta);
+                release(ndw1);
+                fmul(inside, t, delta);
+                fadd(inside, v0, inside);
+                fsub(b, b, a);
+                fmul(b, t, b);
+                fadd(ab, a, b);
+                release(delta, a, b);
+            }
+            final V oneF = constant(C_ONE_F);
+            fsub(correction, oneF, t);
+            release(oneF);
+            fmul(correction, t, correction);
+            fmul(correction, correction, ab);
+            fadd(inside, inside, correction);
+            release(t, correction, ab);
+
+            // Below the first knot and from the second on: the extrapolations, folded where flat.
+            final V below = d0 == 0.0f ? v0 : take();
+            if (d0 != 0.0f) {
+                final V d = constant(base + K_D0);
+                fmul(below, d, distance);
+                fadd(below, v0, below);
+                release(d);
+            }
+            final V above = d1 == 0.0f ? v1 : take();
+            if (d1 != 0.0f) {
+                final V x1 = constant(base + K_X1), d = constant(base + K_D1);
+                fsub(above, x, x1);
+                fmul(above, d, above);
+                fadd(above, v1, above);
+                release(x1, d);
+            }
+            release(distance);
+            final V mask = take();
+            fgreaterEq(mask, x, x0);
+            select(inside, mask, inside, below);
+            final V x1 = constant(base + K_X1);
+            fless(mask, x, x1);
+            select(inside, mask, inside, above);
+            release(x1, x0, mask, x);
+            store(out, 0, inside);
+            release(inside);
+            if (below != v0) release(below);
+            if (above != v1) release(above);
+            release(v0, v1);
+        }, anchorSlot >= 0 ? new Register[] {in, out, aux} : new Register[] {in, out});
     }
 
     private void evaluateOneKnot(Node node) {

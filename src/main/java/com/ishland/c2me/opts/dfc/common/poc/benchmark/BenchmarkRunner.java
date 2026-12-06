@@ -84,7 +84,12 @@ public final class BenchmarkRunner {
     }
 
     /** Allocation is local to this thread; GC counts/time are JVM-wide observations. */
-    public record Iteration(long operations, long elapsedNanos, long allocatedBytes, long gcCount, long gcMillis) {
+    /**
+     * {@code meanKhz}: the clock of the core the timed thread ran on, sampled while it ran
+     * (every batch of operations), or NaN where the host does not say.
+     */
+    public record Iteration(long operations, long elapsedNanos, long allocatedBytes, long gcCount, long gcMillis,
+                            double meanKhz) {
         public double nanosPerOperation() {
             return (double) elapsedNanos / operations;
         }
@@ -108,6 +113,13 @@ public final class BenchmarkRunner {
                 operations += iteration.operations;
             }
             return (double) nanos / operations;
+        }
+
+        /** The mean sampled clock over the measured iterations, in kHz; NaN where unknown. */
+        public double meanKhz() {
+            double sum = 0;
+            for (Iteration iteration : measurements) sum += iteration.meanKhz;
+            return sum / measurements.size();
         }
 
         public double bytesPerOperation() {
@@ -189,8 +201,9 @@ public final class BenchmarkRunner {
                 min = Math.min(min, iteration.nanosPerOperation());
                 max = Math.max(max, iteration.nanosPerOperation());
             }
-            logger.info("{}", String.format(Locale.ROOT, "%s: %.3f us/op (iteration range %.3f–%.3f), %.1f B/op",
-                    result.name, result.nanosPerOperation() / 1000.0, min / 1000.0, max / 1000.0, result.bytesPerOperation()));
+            logger.info("{}", String.format(Locale.ROOT, "%s: %.3f us/op (iteration range %.3f–%.3f), %.1f B/op, clock %.3f GHz",
+                    result.name, result.nanosPerOperation() / 1000.0, min / 1000.0, max / 1000.0, result.bytesPerOperation(),
+                    result.meanKhz() / 1e6));
             results.add(result);
         }
         return List.copyOf(results);
@@ -210,9 +223,10 @@ public final class BenchmarkRunner {
                                                 Duration iterationTime, int operationsPerBatch,
                                                 Counters counters, Logger logger) {
         final Iteration iteration = runIteration(benchmark.operation, iterationTime, operationsPerBatch, counters);
-        logger.info("{}", String.format(Locale.ROOT, "%s %d/%d %s: %.3f us/op, %d ops, %.1f B/op, %d GC / %d ms",
+        logger.info("{}", String.format(Locale.ROOT, "%s %d/%d %s: %.3f us/op, %d ops, %.1f B/op, %d GC / %d ms, %.3f GHz",
                 phase, round + 1, rounds, benchmark.name, iteration.nanosPerOperation() / 1000.0,
-                iteration.operations, iteration.bytesPerOperation(), iteration.gcCount, iteration.gcMillis));
+                iteration.operations, iteration.bytesPerOperation(), iteration.gcCount, iteration.gcMillis,
+                iteration.meanKhz / 1e6));
         return iteration;
     }
 
@@ -222,6 +236,8 @@ public final class BenchmarkRunner {
         final long gcMillisBefore = counters.gcMillis();
         final long bytesBefore = counters.allocatedBytes();
         long operations = 0;
+        double khzSum = 0;
+        int khzSamples = 0;
         final long start = System.nanoTime();
         long elapsed;
         do {
@@ -230,11 +246,42 @@ public final class BenchmarkRunner {
                 operation.run();
             }
             operations += operationsPerBatch;
+            // The clock of the core this thread is on now, between batches of operations.
+            final long khz = Clock.currentKhz();
+            if (khz > 0) {
+                khzSum += khz;
+                khzSamples++;
+            }
             elapsed = System.nanoTime() - start;
         } while (elapsed < duration);
         final long bytesAfter = counters.allocatedBytes();
         return new Iteration(operations, elapsed, bytesBefore < 0 || bytesAfter < 0 ? -1 : bytesAfter - bytesBefore,
-                counters.gcCount() - gcCountBefore, counters.gcMillis() - gcMillisBefore);
+                counters.gcCount() - gcCountBefore, counters.gcMillis() - gcMillisBefore,
+                khzSamples == 0 ? Double.NaN : khzSum / khzSamples);
+    }
+
+    /**
+     * The current clock of the core the calling thread runs on, from Linux's cpufreq
+     * ({@code scaling_cur_freq}: on x86 the effective clock from APERF/MPERF, elsewhere the
+     * clock the governor set), or -1 where it cannot be read.
+     */
+    static final class Clock {
+        private Clock() {
+        }
+
+        static long currentKhz() {
+            try {
+                // Field 39 of /proc/thread-self/stat is the CPU the thread last ran on; the
+                // command name (field 2) is in parentheses and may contain spaces.
+                final String stat = Files.readString(Path.of("/proc/thread-self/stat"));
+                final String[] fields = stat.substring(stat.lastIndexOf(')') + 2).split(" ");
+                final int cpu = Integer.parseInt(fields[39 - 3]);
+                return Long.parseLong(Files.readString(
+                        Path.of("/sys/devices/system/cpu/cpu" + cpu + "/cpufreq/scaling_cur_freq")).strip());
+            } catch (IOException | RuntimeException e) {
+                return -1;
+            }
+        }
     }
 
     private static final class Counters {
