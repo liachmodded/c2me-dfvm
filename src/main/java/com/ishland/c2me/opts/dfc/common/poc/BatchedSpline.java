@@ -129,6 +129,12 @@ public final class BatchedSpline {
         return AsmSplineKernel.executedWork(kernel, executionOrder, coordinates, count);
     }
 
+    /** For a generated kernel, {@link AsmSplineKernel#pruningWork}; null otherwise. */
+    public long[] generatedPruningWork(float[][] coordinates, int count, int lanes) {
+        if (!(program instanceof GeneratedProgram(AsmSplineKernel.Kernel kernel))) return null;
+        return AsmSplineKernel.pruningWork(kernel, executionOrder, coordinates, count, lanes);
+    }
+
     /** For a generated kernel, its shape ({@code width x unroll}); null otherwise. */
     public String generatedShape() {
         return program instanceof GeneratedProgram(AsmSplineKernel.Kernel kernel)

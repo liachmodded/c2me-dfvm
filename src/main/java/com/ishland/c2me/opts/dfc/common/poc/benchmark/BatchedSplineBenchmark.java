@@ -113,6 +113,12 @@ public final class BatchedSplineBenchmark {
                     String.format(Locale.ROOT, "%.3f", result.meanKhz() / 1e6));
             return;
         }
+        final StringBuilder pruning = new StringBuilder();
+        for (int lanes : new int[] {4, 8, 16}) {
+            final long[] p = workload.batched.generatedPruningWork(workload.inputValues, workload.output.count(), lanes);
+            pruning.append(String.format(Locale.ROOT, " %d lanes: %.1f%%;", lanes, 100.0 * (p[0] - p[1]) / p[0]));
+        }
+        LOGGER.info("{}: evaluation work requesting children per vector rather than per batch saves{}", root, pruning);
         final double seconds = result.nanosPerOperation() * 1e-9;
         final double ghz = result.meanKhz() / 1e6;
         final int pipes = Integer.getInteger(BenchmarkRunner.PROPERTY_PREFIX + "vectorPipes", defaultVectorPipes());

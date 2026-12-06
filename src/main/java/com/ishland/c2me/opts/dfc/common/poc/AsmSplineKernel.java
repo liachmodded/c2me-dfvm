@@ -74,6 +74,10 @@ final class AsmSplineKernel {
     // endpoints are constants delta = y1 - y0, a = d0 * width - delta and b - a.
     private static final int K_X0 = 2, K_X1 = 3, K_WIDTH = 4, K_DW0 = 5, K_NDW1 = 6, K_DELTA = 7, K_A = 8,
             K_B_MINUS_A = 9, K_D0 = 10, K_D1 = 11, K_Y0 = 12, K_Y1 = 13;
+    // Nodes of more than two knots reading few children: each child's endpoint bits, from word 2.
+    private static final int K_CHILDREN = 2;
+    /** Up to this many distinct children, a node reads them by plain loads rather than gathers. */
+    static final int MAX_LOADED_CHILDREN = Integer.getInteger("c2me.dfc.asm.loadedChildren", 4);
     private static final int NODE_HEADER_WORDS = 16;
     /**
      * A knot record: loc[k], loc[k + 1], d[k], d[k + 1], y[k], y[k + 1], and two words of
@@ -375,6 +379,48 @@ final class AsmSplineKernel {
         return new long[] {alu, mem};
     }
 
+    /**
+     * What requesting children per vector rather than per batch would save: the evaluation
+     * work (vector arithmetic instructions of each node's step, as this kernel's) of a fill
+     * when a node runs for a batch if any of its 64 samples needs it, against when it runs
+     * for a vector of {@code lanes} samples only if one of those needs it. {@code {batch, vector}}.
+     */
+    static long[] pruningWork(Kernel kernel, Node[] nodes, float[][] coordinates, int count, int lanes) {
+        double batchWork = 0, vectorWork = 0;
+        for (int done = 0; done < count; done += BATCH) {
+            final int samples = Math.min(BATCH, count - done);
+            final long vectors = (samples + lanes - 1) / lanes;
+            final long batchRequested = requests(nodes, coordinates, done, samples);
+            for (int id = 0; id < nodes.length; id++) {
+                if ((batchRequested >>> id & 1) != 0) batchWork += vectors * stepCost(kernel, id, lanes);
+            }
+            for (int v = 0; v < vectors; v++) {
+                final int from = done + v * lanes;
+                final long vectorRequested = requests(nodes, coordinates, from, Math.min(lanes, done + samples - from));
+                for (int id = 0; id < nodes.length; id++) {
+                    if ((vectorRequested >>> id & 1) != 0) vectorWork += stepCost(kernel, id, lanes);
+                }
+            }
+        }
+        return new long[] {Math.round(batchWork), Math.round(vectorWork)};
+    }
+
+    /** A node's evaluation work for one vector of {@code lanes}: its step's work scaled to that many lanes. */
+    private static double stepCost(Kernel kernel, int id, int lanes) {
+        return (double) kernel.work()[id][Work.EVALUATE_STEP_ALU] * lanes / kernel.shape().step();
+    }
+
+    /** The nodes a group of samples needs, as the kernel's requests work out, as bits. */
+    private static long requests(Node[] nodes, float[][] coordinates, int from, int samples) {
+        long requested = 1L << (nodes.length - 1);
+        for (int id = nodes.length - 1; id >= 0; id--) {
+            final Node node = nodes[id];
+            if (!node.hasChildren() || (requested >>> id & 1) == 0) continue;
+            requested |= children(node, coordinates[node.coordinate()], from, samples);
+        }
+        return requested;
+    }
+
     /** The children a batch of a node's samples reads, as bits, as the kernel requests them. */
     private static long children(Node node, float[] x, int from, int samples) {
         final float[] locations = node.locations();
@@ -477,6 +523,12 @@ final class AsmSplineKernel {
                     t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_DELTA, delta);
                     t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_A, a);
                     t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_B_MINUS_A, b - a);
+                }
+            }
+            if (n > 2) {
+                final int[] kids = distinctChildren(node);
+                if (kids.length <= MAX_LOADED_CHILDREN) {
+                    for (int i = 0; i < kids.length; i++) t.setAtIndex(ValueLayout.JAVA_INT, base + K_CHILDREN + i, kids[i]);
                 }
             }
             if (recordWords[node.id()] >= 0) {
@@ -1215,7 +1267,7 @@ final class AsmSplineKernel {
         final Table endpoints = new Table(endpointsWord(node), n, false);
         // The position in the batch of each lane of the step's first vector.
         Register position = null;
-        if (node.hasChildren()) {
+        if (node.hasChildren() && !loadsChildren(node)) {
             position = takeVector();
             loadVector(position, tables, (long) C_IOTA * Float.BYTES);
         }
@@ -1233,7 +1285,7 @@ final class AsmSplineKernel {
             final V input = take();
             load(input, in, 0);
             // Which lanes are samples rather than padding, for reading children's results.
-            final V valid = node.hasChildren() ? take() : null;
+            final V valid = node.hasChildren() && !loadsChildren(node) ? take() : null;
             if (valid != null) fequal(valid, input, input);
             final V left, below;
             if (node.hasChildren()) {
@@ -1273,7 +1325,10 @@ final class AsmSplineKernel {
                 distance = xl;
                 fsub(distance, input, xl);
                 release(input);
-                if (valid != null) {
+                if (loadsChildren(node)) {
+                    resolveByLoads(node, yl, yr);
+                    release(valid);
+                } else if (valid != null) {
                     resolve(yl, valid, stepPosition);
                     resolve(yr, valid, stepPosition);
                     release(valid);
@@ -1293,7 +1348,10 @@ final class AsmSplineKernel {
                 yr = take();
                 lookup(yl, endpoints, left);
                 lookup(yr, endpoints, next);
-                if (valid != null) {
+                if (loadsChildren(node)) {
+                    resolveByLoads(node, yl, yr);
+                    release(valid);
+                } else if (valid != null) {
                     resolve(yl, valid, stepPosition);
                     resolve(yr, valid, stepPosition);
                     release(valid);
@@ -1400,6 +1458,47 @@ final class AsmSplineKernel {
         select(result, flat, endpoint, result);
         release(zero, flat);
         return result;
+    }
+
+    /** The node's children as the bits of their endpoints, each once, in knot order. */
+    private static int[] distinctChildren(Node node) {
+        return java.util.Arrays.stream(toBits(node.endpointValues())).filter(b -> isChild(Float.intBitsToFloat(b)))
+                .distinct().toArray();
+    }
+
+    private static int[] toBits(float[] values) {
+        final int[] bits = new int[values.length];
+        for (int i = 0; i < values.length; i++) bits[i] = Float.floatToRawIntBits(values[i]);
+        return bits;
+    }
+
+    /** Whether a node reads its children by plain loads ({@link #resolveByLoads}). */
+    private static boolean loadsChildren(Node node) {
+        return node.hasChildren() && node.locations().length > 2 && distinctChildren(node).length <= MAX_LOADED_CHILDREN;
+    }
+
+    /**
+     * Endpoints that are a child's result, read by one plain load per child: a lane's value
+     * in a child's slot is at its own position, so the load at the step's place in the slot
+     * holds every lane's, and each lane whose endpoint is that child takes it. {@code aux}
+     * walks the node's bucket row, 4 bytes a sample as a slot does, so each child is at a
+     * fixed displacement from it.
+     */
+    private void resolveByLoads(Node node, V yl, V yr) {
+        final int[] kids = distinctChildren(node);
+        final long row = bucketsOffset() + bucketRows[node.id()] * bucketStrideBytes();
+        final V loaded = take(), match = take();
+        for (int i = 0; i < kids.length; i++) {
+            final long slot = (long) slotOf(Float.intBitsToFloat(kids[i])) * BATCH * Float.BYTES;
+            final V bits = constant(nodeOffsets[node.id()] + K_CHILDREN + i);
+            load(loaded, aux, slot - row);
+            iequal(match, yl, bits);
+            select(yl, match, loaded, yl);
+            iequal(match, yr, bits);
+            select(yr, match, loaded, yr);
+            release(bits);
+        }
+        release(loaded, match);
     }
 
     // ---- two knots: prepare_two_knots() and evaluate_two_knots() ----
