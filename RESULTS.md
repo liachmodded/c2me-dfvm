@@ -93,6 +93,7 @@ defined above.
 | generated, AVX-512 host, 256 x1 | 9.25 · 42% | 6.01 · 41% | 6.50 · 42% | **0.070** · 22% | 35.1 · 49% | 104.1 · 8% |
 | generated, AVX-512, 512 x1 | 7.86 · 27% | 5.31 · 26% | 6.11 · 25% | 0.077 · 12% | 33.1 · 32% | 86.4 · 5% |
 | **generated, AVX-512, 512 x2 (default)** | **7.06** · 31% | **4.70** · 30% | **5.33** · 29% | 0.074 · 13% | **28.8** · 37% | **52.7** · 9% |
+| **+ children by loads (`8f34f2c`)** | 7.14 · 31% | **4.53** · 32% | **4.45** · 35% | **0.052** · 16% | **24.7** · 46% | 53.0 · 9% |
 
 Java measured as above in most runs and about 40% slower in some (offset 92–95 µs,
 unfixed_old 578–594, cave_small 239–259), depending on how its JIT warmed up in that server;
@@ -110,6 +111,7 @@ which the cluster dropped to 3.148 GHz; its peak is computed at the measured clo
 | Java | 112–132 | 89–97 | 18.8–22.3 | 0.30–0.33 | 739–773 | 324–360 |
 | generated, 128 x1 | 58.7 · 55% | 32.4 · 45% | 12.8 · 46% | 0.188 · 44% | 130.7 · 69% | 206.6 · 20% |
 | **generated, 128 x2 (default)** | **45.2** · 71% | **28.1** · 53% | **11.0** · 54% | **0.188** · 50% | **124.0** · 79% | **133.8** · 32% |
+| **+ children by loads (`8f34f2c`)** | 45.2 · 71% | **27.3** · 54% | **10.8** · 54% | **0.166** · 48% | **119.9** · 81% | 135.3 · 32% |
 
 ### RISC-V: SpacemiT K3 (CoM260), X100 cores (cpus 4–7), RVV at 256 bits, measured at 2.000 GHz
 
@@ -118,11 +120,18 @@ which the cluster dropped to 3.148 GHz; its peak is computed at the measured clo
 | Java | 594–653 | 394–404 | 189–193 | 1.75–1.83 | 1859–3342 | 1253–2686 |
 | generated, 256 x1 | 156.7 · 31% | 147.1 · 31% | 84.5 · 32% | 1.014 · 20% | 510.8 · 23% | 462.6 · 22% |
 | **generated, 256 x2 (default)** | **131.2** · 37% | **125.4** · 36% | **71.3** · 38% | **0.919** · 22% | **416.1** · 29% | **377.0** · 27% |
+| **+ children by loads (`8f34f2c`)** | 131.0 · 37% | 125.9 · 36% | **69.6** · 39% | **0.804** · 21% | 418.6 · 30% | **376.6** · 27% |
 
 Java is unstable on the K3 with JJThunder (one run's iterations alone ranged over 30%); the
 generated kernel's spread stayed under 0.5%.
 
 The C kernels are written with AVX2 intrinsics and do not run on the Pixel or the K3.
+
+The last row of each table loads a node's children with plain loads and an integer select
+when it has at most four distinct ones, instead of gathering them
+(`-Dc2me.dfc.asm.loadedChildren`, default 4). It helps where small nodes dominate: on the
+Zen 5 jaggedness gains 17%, unfixed_old 14% and final_density 30%. On the Pixel and the K3
+final_density gains 12–13%, and the large roots move by 3% or less.
 
 ### What the fractions of peak say
 
@@ -186,7 +195,8 @@ only those it reads.
 ## Code
 
 This branch at `21d2155` for the x86-64 and Pixel rows and the C rows, and at `8af2a61`
-(knot records, which only RISC-V uses) for the K3 rows. portable-asm at `48a3347` (x86-64,
+(knot records, which only RISC-V uses) for the K3 rows; the children-by-loads rows at
+`8f34f2c`. portable-asm at `48a3347` (x86-64,
 Pixel) and `9cd30b0` (K3, with `gatherFields`).
 
 ## Reproducing
