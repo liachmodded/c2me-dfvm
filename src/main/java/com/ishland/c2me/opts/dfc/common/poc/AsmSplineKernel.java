@@ -75,6 +75,12 @@ final class AsmSplineKernel {
     private static final int K_X0 = 2, K_X1 = 3, K_WIDTH = 4, K_DW0 = 5, K_NDW1 = 6, K_DELTA = 7, K_A = 8,
             K_B_MINUS_A = 9, K_D0 = 10, K_D1 = 11, K_Y0 = 12, K_Y1 = 13;
     private static final int NODE_HEADER_WORDS = 16;
+    /**
+     * A knot record: loc[k], loc[k + 1], d[k], d[k + 1], y[k], y[k + 1], and two words of
+     * padding, so one load of six fields per lane takes every value a sample needs after the
+     * search, at a byte offset of k << 5.
+     */
+    private static final int RECORD_WORDS = 8;
     /** Every table is padded to whole vectors of the widest width, 16 floats. */
     private static final int TABLE_ALIGN = 16;
 
@@ -185,6 +191,10 @@ final class AsmSplineKernel {
     private final boolean vectorMasks;
     private final DataType permuteType;
     private final int[] nodeOffsets;
+    /** Per node, where its knot records start (see {@link #RECORD_WORDS}), or -1 where it has none. */
+    private final int[] recordWords;
+    /** Whether one load per lane brings a knot record's six fields ({@code gatherFields}, RISC-V). */
+    private final boolean records;
     private final int[] bucketRows;
     private final int bucketRowCount;
     private final int tableWords;
@@ -233,14 +243,22 @@ final class AsmSplineKernel {
         else if (asm.can(Ops.permute(I32_V), v0, v1, v2)) permuteType = I32_V;
         else throw new UnsupportedOperationException(platform + " cannot permute 32-bit lanes at " + width + " bits");
 
-        // Tables: the constants, then for each node a header and three tables.
+        this.records = canGatherRecords();
+        // Tables: the constants, then for each node a header and three tables, and for a node
+        // read by gathers, its knot records where the platform loads them whole.
         nodeOffsets = new int[nodes.length];
+        recordWords = new int[nodes.length];
         bucketRows = new int[nodes.length];
         int words = CONSTANT_WORDS;
         int rows = 0;
         for (Node node : nodes) {
             nodeOffsets[node.id()] = words;
             words += NODE_HEADER_WORDS + 3 * tableStride(node.locations().length);
+            recordWords[node.id()] = -1;
+            if (records && node.locations().length > 2 * lanes) {
+                recordWords[node.id()] = words;
+                words += RECORD_WORDS * node.locations().length;
+            }
             // Two-knot nodes compare against their knots directly and keep no bucket.
             bucketRows[node.id()] = node.hasChildren() && node.locations().length > 2 ? rows++ : -1;
         }
@@ -461,6 +479,18 @@ final class AsmSplineKernel {
                     t.setAtIndex(ValueLayout.JAVA_FLOAT, base + K_B_MINUS_A, b - a);
                 }
             }
+            if (recordWords[node.id()] >= 0) {
+                for (int k = 0; k < n; k++) {
+                    final long r = recordWords[node.id()] + (long) RECORD_WORDS * k;
+                    final boolean last = k == n - 1;    // its right side is never used: it extrapolates
+                    t.setAtIndex(ValueLayout.JAVA_FLOAT, r, node.locations()[k]);
+                    t.setAtIndex(ValueLayout.JAVA_FLOAT, r + 1, last ? 0 : node.locations()[k + 1]);
+                    t.setAtIndex(ValueLayout.JAVA_FLOAT, r + 2, node.derivatives()[k]);
+                    t.setAtIndex(ValueLayout.JAVA_FLOAT, r + 3, last ? 0 : node.derivatives()[k + 1]);
+                    t.setAtIndex(ValueLayout.JAVA_FLOAT, r + 4, node.endpointValues()[k]);
+                    t.setAtIndex(ValueLayout.JAVA_FLOAT, r + 5, last ? 0 : node.endpointValues()[k + 1]);
+                }
+            }
             final int tablesAt = base + NODE_HEADER_WORDS;
             for (int i = 0; i < n; i++) {
                 t.setAtIndex(ValueLayout.JAVA_FLOAT, tablesAt + i, node.locations()[i]);
@@ -581,15 +611,18 @@ final class AsmSplineKernel {
         return new V(r);
     }
 
+    /** Registers held for a whole node (the record runs): releasing them does nothing. */
+    private final java.util.Set<Register> reserved = new java.util.HashSet<>();
+
     private void release(V... values) {
         for (V v : values) {
             if (v == null) continue;
-            for (Register r : v.r) freeVectors.addFirst(r);
+            for (Register r : v.r) release(r);
         }
     }
 
     private void release(Register r) {
-        freeVectors.addFirst(r);
+        if (!reserved.contains(r)) freeVectors.addFirst(r);
     }
 
     // ---- small helpers over the assembler ----
@@ -833,6 +866,69 @@ final class AsmSplineKernel {
         }
         if (offsets != index) release(offsets);
         if (!maskRegister) release(mask);
+    }
+
+    /** Whether {@code gatherFields(F32_V, 6)} encodes here with the registers this kernel would give it. */
+    private boolean canGatherRecords() {
+        if (maskReg == null) return false;
+        final Register[] free = freeVectors.toArray(Register[]::new);
+        final Register[] run = findRun(6);
+        if (run == null) return false;
+        Register index = null;
+        for (Register r : free) {
+            boolean inRun = false;
+            for (Register x : run) inRun |= x.aliases(r);
+            if (!inRun) {
+                index = r;
+                break;
+            }
+        }
+        return index != null && asm.can(Ops.gatherFields(F32_V, 6), run[0], maskReg, Mem.of(t1, index, 1));
+    }
+
+    /** Free vector registers with consecutive numbers, lowest first; null if there is no such run. */
+    private Register[] findRun(int count) {
+        final List<Register> all = platform.registers(RegisterClass.VECTOR, width);
+        for (int start = 0; start + count <= all.size(); start++) {
+            final Register[] run = new Register[count];
+            boolean ok = true;
+            for (int i = 0; i < count && ok; i++) {
+                final Register r = all.get(start + i);
+                ok = r.index() == all.get(start).index() + i && freeVectors.contains(r);
+                run[i] = r;
+            }
+            if (ok) return run;
+        }
+        return null;
+    }
+
+    private Register[] takeRun(int count) {
+        final Register[] run = findRun(count);
+        if (run == null) throw new OutOfRegisters(platform + ": no run of " + count + " vector registers at " + shape);
+        for (Register r : run) freeVectors.remove(r);
+        return run;
+    }
+
+    /**
+     * The six values of each lane's knot {@code left}: loc, d and y at {@code left} and at
+     * {@code left + 1}, by one record load per vector.
+     */
+    private V[] gatherRecord(int word, V left, Register[][] runs) {
+        final V offsets = take();
+        for (int u = 0; u < unroll; u++) emit(Ops.shlImm(I32_V), offsets.at(u), left.at(u), Imm.of(5));
+        addImm(t1, tables, (long) word * Float.BYTES);
+        for (int u = 0; u < unroll; u++) {
+            emit(Ops.maskAll(F32_V), maskReg);
+            emit(Ops.gatherFields(F32_V, 6), runs[u][0], maskReg, Mem.of(t1, offsets.at(u), 1));
+        }
+        release(offsets);
+        final V[] fields = new V[6];
+        for (int f = 0; f < 6; f++) {
+            final Register[] r = new Register[unroll];
+            for (int u = 0; u < unroll; u++) r[u] = runs[u][f];
+            fields[f] = new V(r);
+        }
+        return fields;
     }
 
     // ---- the function ----
@@ -1124,6 +1220,14 @@ final class AsmSplineKernel {
             loadVector(position, tables, (long) C_IOTA * Float.BYTES);
         }
         final Register stepPosition = position;
+        // The runs the record loads write, one per vector in flight, held for the whole node.
+        final Register[][] recordRuns = recordWords[node.id()] >= 0 ? new Register[unroll][] : null;
+        if (recordRuns != null) {
+            for (int u = 0; u < unroll; u++) {
+                recordRuns[u] = takeRun(6);
+                reserved.addAll(List.of(recordRuns[u]));
+            }
+        }
 
         stepLoop(() -> {
             final V input = take();
@@ -1151,27 +1255,55 @@ final class AsmSplineKernel {
             final V next = interval(node, left, extrapolate);
 
             // Locations: the width, then the distance, after which the input is done with.
-            final V xl = take(), xr = take();
-            lookup(xl, locations, left);
-            lookup(xr, locations, next);
-            final V width = xr;
-            fsub(width, xr, xl);
-            final V distance = xl;
-            fsub(distance, input, xl);
-            release(input);
+            final V xl, xr, yl, yr, dl, dr, width, distance;
+            if (recordWords[node.id()] >= 0) {
+                // One load per lane of knot left's record. Where a lane extrapolates, its right
+                // side is the next knot's rather than the left one's, as the general path has it:
+                // only the interpolation reads it, and the select below drops that for the lane.
+                final V[] fields = gatherRecord(recordWords[node.id()], left, recordRuns);
+                release(left, next);
+                xl = fields[0];
+                xr = fields[1];
+                dl = fields[2];
+                dr = fields[3];
+                yl = fields[4];
+                yr = fields[5];
+                width = xr;
+                fsub(width, xr, xl);
+                distance = xl;
+                fsub(distance, input, xl);
+                release(input);
+                if (valid != null) {
+                    resolve(yl, valid, stepPosition);
+                    resolve(yr, valid, stepPosition);
+                    release(valid);
+                }
+            } else {
+                xl = take();
+                xr = take();
+                lookup(xl, locations, left);
+                lookup(xr, locations, next);
+                width = xr;
+                fsub(width, xr, xl);
+                distance = xl;
+                fsub(distance, input, xl);
+                release(input);
 
-            final V yl = take(), yr = take();
-            lookup(yl, endpoints, left);
-            lookup(yr, endpoints, next);
-            if (valid != null) {
-                resolve(yl, valid, stepPosition);
-                resolve(yr, valid, stepPosition);
-                release(valid);
+                yl = take();
+                yr = take();
+                lookup(yl, endpoints, left);
+                lookup(yr, endpoints, next);
+                if (valid != null) {
+                    resolve(yl, valid, stepPosition);
+                    resolve(yr, valid, stepPosition);
+                    release(valid);
+                }
+                dl = take();
+                dr = take();
+                lookup(dl, derivatives, left);
+                lookup(dr, derivatives, next);
+                release(left, next);
             }
-            final V dl = take(), dr = take();
-            lookup(dl, derivatives, left);
-            lookup(dr, derivatives, next);
-            release(left, next);
 
             final V inside = interpolate(distance, width, dl, dr, yl, yr);
             release(width, dr);
@@ -1188,6 +1320,12 @@ final class AsmSplineKernel {
             }
         }, node.hasChildren() ? new Register[] {in, out, aux} : new Register[] {in, out});
 
+        if (recordRuns != null) {
+            for (Register[] run : recordRuns) {
+                reserved.removeAll(List.of(run));
+                for (Register r : run) release(r);
+            }
+        }
         if (position != null) release(position);
         locations.close();
         derivatives.close();

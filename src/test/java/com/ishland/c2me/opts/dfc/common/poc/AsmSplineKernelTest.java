@@ -88,7 +88,8 @@ class AsmSplineKernelTest {
                     final Node[] nodes = randomNodes(random, 1 + random.nextInt(12), -1);
                     try {
                         final AsmSplineKernel.Kernel kernel = AsmSplineKernel.generate(platform, nodes, nodes.length, shape, false);
-                        if (seed == 0) System.out.println(platform + " " + shape + " -> " + kernel.shape());
+                        if (seed == 0) System.out.println(platform + " " + shape + " -> " + kernel.shape()
+                                + (kernel.listing().contains("vluxseg6") ? " (knot records)" : ""));
                     } catch (RuntimeException e) {
                         failures.add(platform + " " + shape + ": " + e);
                         break;
